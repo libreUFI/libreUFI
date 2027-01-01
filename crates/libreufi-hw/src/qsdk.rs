@@ -693,7 +693,7 @@ fn ensure_bridge_and_daemons(cfg: &DeviceConfig) {
         let _ = fs::write("/proc/sys/net/ipv4/conf/br0/arp_accept", "1");
     }
     if Path::new("/sys/class/net/br0/bridge/multicast_snooping").exists() {
-        let _ = fs::write("/sys/class/net/br0/bridge/multicast_snooping", "1");
+        let _ = fs::write("/sys/class/net/br0/bridge/multicast_snooping", "0");
     }
     if Path::new("/proc/sys/ppe/bridge_mgr/fdb_disabled").exists() {
         let _ = fs::write("/proc/sys/ppe/bridge_mgr/fdb_disabled", "0\n");

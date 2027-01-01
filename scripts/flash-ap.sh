@@ -23,6 +23,7 @@ Options:
   --switch-slot <prev|0|1|stock|libreufi>  Flip dual-boot slot (u7-pro-xg / u7-pro-xgs) and reboot without reflashing
   --sync-backup-slot    Copy active confirmed libreUFI FIT into inactive slot without rebooting
   --restore-stock <file>  Flash official stock FIT/container to inactive slot (or Slot 0), verify, and reboot into stock
+  --no-switch           With --restore-stock, write and verify stock FIT in inactive slot without flipping bootsel or rebooting
   --force-unconfirmed   Allow U7 A/B upgrade even if active build has not written boot-confirmed yet
   --execute             Perform the guarded flash after preflight and backup succeed
   -h, --help            Show this help message
@@ -41,6 +42,7 @@ STOCK_SLOT0_IMAGE=""
 SWITCH_SLOT=""
 SYNC_BACKUP_SLOT="false"
 RESTORE_STOCK=""
+NO_SWITCH="false"
 FORCE_UNCONFIRMED="false"
 EXECUTE="false"
 
@@ -58,6 +60,7 @@ while [ "$#" -gt 0 ]; do
     --switch-slot) SWITCH_SLOT="${2:-}"; shift 2 ;;
     --sync-backup-slot) SYNC_BACKUP_SLOT="true"; shift ;;
     --restore-stock) RESTORE_STOCK="${2:-}"; shift 2 ;;
+    --no-switch) NO_SWITCH="true"; shift ;;
     --force-unconfirmed) FORCE_UNCONFIRMED="true"; shift ;;
     --execute) EXECUTE="true"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -1265,12 +1268,15 @@ RST_PY
   BS_SHA="$(sha256_file "$BS_FILE")"
   echo "Uploading official stock FIT ($STOCK_SZ B) to restore into slot $INACTIVE_SLOT ($INACTIVE_DEV)..."
   ssh "${SSH_OPTS[@]}" "$TARGET" "cat > /tmp/libreufi-restore-stock.fit" < "$STOCK_FIT"
-  ssh "${SSH_OPTS[@]}" "$TARGET" "cat > /tmp/libreufi-bs-restore.bin" < "$BS_FILE"
-  ssh "${SSH_OPTS[@]}" "$TARGET" sh -s -- "$INACTIVE_DEV" "$STOCK_SZ" "$STOCK_SHA" "$BS_DEV" "$BS_SHA" <<'RST_EOF'
+  if [ "$NO_SWITCH" != "true" ]; then
+    ssh "${SSH_OPTS[@]}" "$TARGET" "cat > /tmp/libreufi-bs-restore.bin" < "$BS_FILE"
+  fi
+  ssh "${SSH_OPTS[@]}" "$TARGET" sh -s -- "$INACTIVE_DEV" "$STOCK_SZ" "$STOCK_SHA" "$BS_DEV" "$BS_SHA" "$ACTIVE_SLOT" "$INACTIVE_SLOT" "$NO_SWITCH" <<'RST_EOF'
 set -eu
-FITDEV="$1"; FITSZ="$2"; FITSHA="$3"; BSDEV="$4"; BSSHA="$5"
+FITDEV="$1"; FITSZ="$2"; FITSHA="$3"; BSDEV="$4"; BSSHA="$5"; ASLOT="$6"; SSLOT="$7"; NOSWITCH="$8"
 UP_SHA="$(sha256sum /tmp/libreufi-restore-stock.fit | awk '{print $1}')"
 if [ "$UP_SHA" != "$FITSHA" ]; then
+  rm -f /tmp/libreufi-restore-stock.fit /tmp/libreufi-bs-restore.bin
   echo "error: stock FIT upload SHA-256 mismatch ($UP_SHA != $FITSHA)" >&2
   exit 1
 fi
@@ -1287,18 +1293,37 @@ if [ "$CHK_F" != "$FITSHA" ]; then
   echo "error: stock FIT readback SHA-256 mismatch on $FITDEV" >&2
   exit 1
 fi
+if ! grep -q ' /tmp/log ' /proc/mounts && [ -b /dev/mmcblk0p6 ]; then
+  mkdir -p /tmp/log
+  mount -t ext4 /dev/mmcblk0p6 /tmp/log
+fi
+if [ -d /tmp/log/.libreufi/state ]; then
+  printf '%s\n' "$SSLOT" > /tmp/log/.libreufi/state/fallback-slot
+  printf '%s\n' "$SSLOT" > /tmp/log/.libreufi/state/stock-fallback-slot
+  printf '%s\n' "$ASLOT" > /tmp/log/.libreufi/state/libreufi-slot
+  sync
+fi
+if [ "$NOSWITCH" = "true" ]; then
+  rm -f /tmp/libreufi-restore-stock.fit
+  echo "Verified stock FIT readback ($CHK_F) in slot $SSLOT ($FITDEV); active slot $ASLOT unchanged."
+  exit 0
+fi
 dd if=/tmp/libreufi-bs-restore.bin of="$BSDEV" bs=8 count=1 conv=fsync
 sync
 CHK_B="$(head -c 8 "$BSDEV" | sha256sum | awk '{print $1}')"
 if [ "$CHK_B" != "$BSSHA" ]; then
-  echo "error: bs readback SHA-256 mismatch on $BSDEV" >&2
+  echo "error: bs readback SHA-256 mismatch on $BSDEV ($CHK_B != $BSSHA)" >&2
   exit 1
 fi
 rm -f /tmp/libreufi-restore-stock.fit /tmp/libreufi-bs-restore.bin
 echo "Verified stock FIT and bs readback. Rebooting into stock UniFi OS..."
 ( sleep 1; sync; reboot ) >/dev/null 2>&1 &
 RST_EOF
-  echo "Done. Rebooting $MODEL into stock UniFi OS (slot $INACTIVE_SLOT)."
+  if [ "$NO_SWITCH" = "true" ]; then
+    echo "Done. Restored verified stock UniFi OS into inactive slot $INACTIVE_SLOT ($INACTIVE_DEV); active libreUFI slot $ACTIVE_SLOT unchanged."
+  else
+    echo "Done. Rebooting $MODEL into stock UniFi OS (slot $INACTIVE_SLOT)."
+  fi
   exit 0
 fi
 
