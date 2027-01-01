@@ -500,7 +500,7 @@ stdenv.mkDerivation {
       [ -n "$SERVERS" ] || SERVERS="0.pool.ntp.org 1.pool.ntp.org"
       GW_HEX="$(awk '$2 == "00000000" && $3 != "00000000" { print $3; exit }' /proc/net/route 2>/dev/null || true)"
       GW_IP=""
-      if [ -n "$GW_HEX" ] && [ "${#GW_HEX}" -eq 8 ]; then
+      if [ -n "$GW_HEX" ] && [ "''${#GW_HEX}" -eq 8 ]; then
         GW_IP="$(printf '%d.%d.%d.%d' "0x$(echo "$GW_HEX" | cut -c7-8)" "0x$(echo "$GW_HEX" | cut -c5-6)" "0x$(echo "$GW_HEX" | cut -c3-4)" "0x$(echo "$GW_HEX" | cut -c1-2)")"
       fi
       procd_open_instance
