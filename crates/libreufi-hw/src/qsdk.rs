@@ -310,7 +310,7 @@ pub fn render_qsdk_hostapd_vap_conf(
                 }
             } else {
                 lines.push(if use_ft {
-                    "wpa_key_mgmt=WPA-PSK SAE FT-SAE".to_string()
+                    "wpa_key_mgmt=SAE FT-SAE WPA-PSK FT-PSK".to_string()
                 } else {
                     "wpa_key_mgmt=WPA-PSK SAE".to_string()
                 });
@@ -377,6 +377,10 @@ pub fn render_qsdk_hostapd_vap_conf(
         }
     }
 
+    if w.rrm_80211k {
+        lines.push("rrm_neighbor_report=1".to_string());
+        lines.push("rrm_beacon_report=1".to_string());
+    }
     if w.bss_transition_80211v {
         lines.push("bss_transition=1".to_string());
     }
@@ -704,6 +708,8 @@ fn init_qsdk_radio(radio_dev: &str, band: Band, country_id: &str) {
         run_cfg80211tool(&[radio_dev, "mbss_auto", "0"]);
         run_cfg80211tool(&[radio_dev, "acs_6g_only_psc", "1"]);
         run_cfg80211tool(&[radio_dev, "set_incl_5g_rnr", "1"]);
+    } else if Path::new("/sys/class/net/wifi2").exists() {
+        run_cfg80211tool(&[radio_dev, "set_incl_6g_rnr", "1"]);
     }
 }
 
@@ -1086,6 +1092,8 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
         run_cfg80211tool(&[&vap, "ppe_vlan", "0"]);
         run_cfg80211tool(&[&vap, "vlan_id", &w.vlan.to_string(), "0"]);
         run_cfg80211tool(&[&vap, "wnm", if w.bss_transition_80211v { "1" } else { "0" }]);
+        run_cfg80211tool(&[&vap, "rrm", if w.rrm_80211k { "1" } else { "0" }]);
+        run_cfg80211tool(&[&vap, "mcastenhance", if w.multicast_to_unicast { "2" } else { "0" }]);
         run_cmd_quiet("ip", &["link", "set", radio_dev, "up"]);
         if w.vlan == cfg.mgmt_vlan || w.vlan <= 1 {
             run_cmd_quiet("brctl", &["addif", "br0", &vap]);
@@ -1275,6 +1283,15 @@ mod tests {
         assert!(conf5.contains("eht_oper_chwidth=1\n"));
         assert!(conf5.contains("eht_oper_centr_freq_seg0_idx=42\n"));
         assert!(conf5.contains("[DSSS_CCK-40][HT40+][SHORT-GI-40]\n"));
+
+        let mut w5_mixed = w5.clone();
+        w5_mixed.security = WlanSecurity::Wpa2Wpa3Mixed;
+        w5_mixed.pmf = PmfMode::Optional;
+        w5_mixed.rrm_80211k = true;
+        let conf5m = render_qsdk_hostapd_vap_conf(&cfg, "wifi1ap1", &w5_mixed, 44, 80, Some("192.0.2.10"));
+        assert!(conf5m.contains("wpa_key_mgmt=SAE FT-SAE WPA-PSK FT-PSK\n"));
+        assert!(conf5m.contains("rrm_neighbor_report=1\n"));
+        assert!(conf5m.contains("rrm_beacon_report=1\n"));
 
         let mesh = MeshConfig {
             enabled: true,

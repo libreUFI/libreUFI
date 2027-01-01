@@ -531,8 +531,11 @@ pub fn parse_unifi_system_cfg(
                 || is_enabled(kv.get(&format!("aaa.{aidx}.wpa3.ft.status"))),
             bss_transition_80211v: is_enabled(kv.get(&format!("aaa.{aidx}.bss_transition")))
                 || is_enabled(kv.get(&format!("wireless.{idx}.bss_transition"))),
-            rrm_80211k: is_enabled(kv.get(&format!("wireless.{idx}.rrm")))
-                || is_enabled(kv.get(&format!("aaa.{aidx}.11k.status"))),
+            rrm_80211k: kv
+                .get(&format!("aaa.{aidx}.11k.status"))
+                .or_else(|| kv.get(&format!("wireless.{idx}.rrm")))
+                .map(|s| !matches!(s.as_str(), "disabled" | "false" | "0" | "no"))
+                .unwrap_or(true),
             pmf,
             multicast_to_unicast: true,
             isolate_clients: is_enabled(kv.get(&format!("wireless.{idx}.l2_isolation"))),

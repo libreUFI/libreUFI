@@ -490,6 +490,31 @@ stdenv.mkDerivation {
     EOF
     chmod 755 rootfs/etc/init.d/sshd
 
+    cat > rootfs/etc/init.d/libreufi-ntpd <<'EOF'
+    #!/bin/sh /etc/rc.common
+    START=55
+    USE_PROCD=1
+    start_service() {
+      [ -x /usr/sbin/ntpd ] || return 0
+      SERVERS="$(sed -n '/"ntp_servers"/,/]/p' /etc/libreufi/config.json 2>/dev/null | sed -n 's/^[[:space:]]*"\([^":]*\)"[,[:space:]]*$/\1/p' | grep -v 'ntp_servers' || true)"
+      [ -n "$SERVERS" ] || SERVERS="0.pool.ntp.org 1.pool.ntp.org"
+      GW_HEX="$(awk '$2 == "00000000" && $3 != "00000000" { print $3; exit }' /proc/net/route 2>/dev/null || true)"
+      GW_IP=""
+      if [ -n "$GW_HEX" ] && [ "${#GW_HEX}" -eq 8 ]; then
+        GW_IP="$(printf '%d.%d.%d.%d' "0x$(echo "$GW_HEX" | cut -c7-8)" "0x$(echo "$GW_HEX" | cut -c5-6)" "0x$(echo "$GW_HEX" | cut -c3-4)" "0x$(echo "$GW_HEX" | cut -c1-2)")"
+      fi
+      procd_open_instance
+      procd_set_param command /usr/sbin/ntpd -n -N
+      [ -n "$GW_IP" ] && procd_append_param command -p "$GW_IP"
+      for srv in $SERVERS; do
+        [ "$srv" = "$GW_IP" ] || procd_append_param command -p "$srv"
+      done
+      procd_set_param respawn
+      procd_close_instance
+    }
+    EOF
+    chmod 755 rootfs/etc/init.d/libreufi-ntpd
+
     cat > rootfs/etc/init.d/libreufid <<'EOF'
     #!/bin/sh /etc/rc.common
     START=60
@@ -563,6 +588,7 @@ stdenv.mkDerivation {
     mkdir -p rootfs/etc/rc.d
     ln -sf ../init.d/libreufi-qsdk-init rootfs/etc/rc.d/S49libreufi-qsdk-init
     ln -sf ../init.d/sshd rootfs/etc/rc.d/S50sshd
+    ln -sf ../init.d/libreufi-ntpd rootfs/etc/rc.d/S55libreufi-ntpd
     ln -sf ../init.d/libreufid rootfs/etc/rc.d/S60libreufid
     ln -sf ../init.d/libreufi-boot-guard rootfs/etc/rc.d/S95libreufi-boot-guard
 
@@ -740,6 +766,8 @@ stdenv.mkDerivation {
     test -x rootfs/usr/libexec/sshd-session
     test -x rootfs/usr/libexec/sshd-auth
     test -x rootfs/usr/sbin/libreufid
+    test -x rootfs/etc/init.d/libreufi-ntpd
+    test -L rootfs/etc/rc.d/S55libreufi-ntpd
     ! grep -aE '/nix/store/[0-9a-df-np-sv-z]{32}-' rootfs/usr/sbin/sshd
     ! grep -aE '/nix/store/[0-9a-df-np-sv-z]{32}-' rootfs/usr/sbin/libreufid
     ! strings rootfs/usr/sbin/sshd | grep -qE 'nix/store/.*libexec'

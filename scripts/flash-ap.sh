@@ -475,13 +475,70 @@ run_openwrt_sysupgrade() {
   fi
   echo "Validating image with sysupgrade -T..."
   ssh "${SSH_OPTS[@]}" "$TARGET" "sysupgrade -T '$REMOTE_IMG'"
-  echo "Launching sysupgrade -n (fresh libreUFI config)..."
-  set +e
-  ssh "${SSH_OPTS[@]}" "$TARGET" "sysupgrade -n '$REMOTE_IMG'"
-  rc=$?
-  set -e
+  if [ "$IS_LIBREUFI" = "yes" ]; then
+    echo "Preparing state-preserving sysupgrade backup (/etc/libreufi/state/*.json and SSH host key)..."
+    PRESERVE_ARCHIVE="$(ssh "${SSH_OPTS[@]}" "$TARGET" 'sh -s' <<'PRESERVE_EOF'
+set -eu
+STAGE="/tmp/libreufi-stage"
+ARCHIVE="/tmp/libreufi-preserve.tar.gz"
+rm -rf "$STAGE" "$ARCHIVE"
+HAS_FILES="false"
+for sdir in /etc/librefi/state /etc/libreufi/state; do
+  [ -d "$sdir" ] || continue
+  for f in "$sdir"/*.json; do
+    [ -f "$f" ] || continue
+    mkdir -p "$STAGE/etc/libreufi/state"
+    chmod 700 "$STAGE/etc/libreufi/state"
+    cp -f "$f" "$STAGE/etc/libreufi/state/$(basename "$f")"
+    chmod 600 "$STAGE/etc/libreufi/state/$(basename "$f")"
+    HAS_FILES="true"
+  done
+done
+if [ -f /etc/ssh/ssh_host_ed25519_key ]; then
+  mkdir -p "$STAGE/etc/ssh"
+  chmod 755 "$STAGE/etc/ssh"
+  cp -f /etc/ssh/ssh_host_ed25519_key "$STAGE/etc/ssh/ssh_host_ed25519_key"
+  chmod 600 "$STAGE/etc/ssh/ssh_host_ed25519_key"
+  HAS_FILES="true"
+fi
+if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
+  mkdir -p "$STAGE/etc/ssh"
+  chmod 755 "$STAGE/etc/ssh"
+  cp -f /etc/ssh/ssh_host_ed25519_key.pub "$STAGE/etc/ssh/ssh_host_ed25519_key.pub"
+  chmod 644 "$STAGE/etc/ssh/ssh_host_ed25519_key.pub"
+fi
+if [ "$HAS_FILES" = "true" ]; then
+  (cd "$STAGE" && tar -czf "$ARCHIVE" etc)
+  rm -rf "$STAGE"
+  echo "$ARCHIVE"
+else
+  rm -rf "$STAGE"
+  echo "none"
+fi
+PRESERVE_EOF
+)"
+    if [ "$PRESERVE_ARCHIVE" != "none" ] && [ -n "$PRESERVE_ARCHIVE" ]; then
+      echo "Launching sysupgrade -f $PRESERVE_ARCHIVE (preserving adoption state and SSH host key)..."
+      set +e
+      ssh "${SSH_OPTS[@]}" "$TARGET" "sysupgrade -f '$PRESERVE_ARCHIVE' '$REMOTE_IMG'"
+      rc=$?
+      set -e
+    else
+      echo "Launching sysupgrade -n (no prior state files found)..."
+      set +e
+      ssh "${SSH_OPTS[@]}" "$TARGET" "sysupgrade -n '$REMOTE_IMG'"
+      rc=$?
+      set -e
+    fi
+  else
+    echo "Launching sysupgrade -n (fresh libreUFI config)..."
+    set +e
+    ssh "${SSH_OPTS[@]}" "$TARGET" "sysupgrade -n '$REMOTE_IMG'"
+    rc=$?
+    set -e
+  fi
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 255 ]; then
-    echo "error: sysupgrade -n failed with exit code $rc" >&2
+    echo "error: sysupgrade failed with exit code $rc" >&2
     exit "$rc"
   fi
 }

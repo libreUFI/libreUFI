@@ -540,3 +540,40 @@ radio.3.cwm.mode=2
     assert_eq!(r6_cb.width_mhz, 160);
     assert_eq!(r6_cb.htmode, "EHT160");
 }
+
+#[test]
+fn unifi_system_cfg_defaults_rrm_80211k_true_and_respects_disabled() {
+    let site = parse_site_str(TWO_AP_SITE, false).unwrap();
+    let base = compile_site_device(&site, "ap-1", true).unwrap();
+    let sys_cfg = r#"
+radio.1.status=enabled
+radio.1.phyname=wifi1
+radio.1.channel=44
+radio.1.ieee_mode=11naht80
+wireless.1.status=enabled
+wireless.1.devname=wifi1ap0
+wireless.1.parent=wifi1
+wireless.1.ssid=Default11k
+wireless.1.security=wpapsk
+aaa.1.status=enabled
+aaa.1.devname=wifi1ap0
+aaa.1.wpa.psk=correcthorsebatterystaple
+wireless.2.status=enabled
+wireless.2.devname=wifi1ap1
+wireless.2.parent=wifi1
+wireless.2.ssid=No11k
+wireless.2.security=wpapsk
+aaa.2.status=enabled
+aaa.2.devname=wifi1ap1
+aaa.2.11k.status=disabled
+aaa.2.wpa.psk=correcthorsebatterystaple
+"#;
+    let parsed = parse_unifi_system_cfg(sys_cfg, None, &base).unwrap();
+    let RoleConfig::Ap { wlans, .. } = &parsed.role_config else {
+        panic!("expected AP role");
+    };
+    let w_default = wlans.iter().find(|w| w.ssid == "Default11k").unwrap();
+    let w_disabled = wlans.iter().find(|w| w.ssid == "No11k").unwrap();
+    assert!(w_default.rrm_80211k);
+    assert!(!w_disabled.rrm_80211k);
+}
