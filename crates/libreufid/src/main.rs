@@ -695,6 +695,7 @@ async fn run_daemon(
             let mut dhcp_renewed = false;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = libreufi_hw::qsdk::refresh_qsdk_own_ip_if_needed();
                 let Ok(Some(cfg)) = st_ul.commit.active_config().await else {
                     continue;
                 };

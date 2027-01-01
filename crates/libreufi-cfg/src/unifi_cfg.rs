@@ -536,6 +536,14 @@ pub fn parse_unifi_system_cfg(
             .get(&format!("aaa.{aidx}.iapp_key"))
             .filter(|s| s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()))
             .cloned();
+        let mobility_domain_override = Some(
+            kv.get(&format!("aaa.{aidx}.mobility_domain"))
+                .or_else(|| kv.get(&format!("wireless.{idx}.mobility_domain")))
+                .map(|s| s.trim())
+                .filter(|s| s.len() == 4 && s.chars().all(|c| c.is_ascii_hexdigit()))
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| libreufi_schema::derive_unifi_wlan_id(&ssid)),
+        );
         wlans.push(ResolvedWlan {
             name: format!("unifi-{idx}"),
             ssid,
@@ -569,7 +577,7 @@ pub fn parse_unifi_system_cfg(
                 .unwrap_or_else(|| "02:4c:55:00:00:01".to_string()),
             roaming_peers: Vec::new(),
             wds: is_enabled(kv.get(&format!("wireless.{idx}.wds"))),
-            mobility_domain_override: None,
+            mobility_domain_override,
             ft_wildcard_key_hex,
             dtim_period: kv
                 .get(&format!("wireless.{idx}.dtim_period"))

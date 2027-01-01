@@ -390,7 +390,7 @@ stdenv.mkDerivation {
       if [ ! -d /sys/class/net/br0 ]; then
         brctl addbr br0
         echo 2048 > /sys/class/net/br0/bridge/hash_max 2>/dev/null || true
-        echo 1 > /sys/class/net/br0/bridge/multicast_snooping 2>/dev/null || true
+        echo 0 > /sys/class/net/br0/bridge/multicast_snooping 2>/dev/null || true
         HWMAC="$(sed -n 's/^eth0\.macaddr=//p' /proc/ubnthal/system.info 2>/dev/null | head -n 1)"
         [ -n "$HWMAC" ] && ip link set dev br0 address "$HWMAC" 2>/dev/null || true
         brctl setfd br0 1
@@ -452,6 +452,8 @@ stdenv.mkDerivation {
         [ -w /sys/class/ui_leds/led_tempo ] && printf '120' > /sys/class/ui_leds/led_tempo 2>/dev/null || true
       fi
 
+      : > /var/run/peer_aps 2>/dev/null || true
+      : > /var/run/peer_aps.lock 2>/dev/null || true
       if [ ! -e /var/run/hostapd/global ] && [ -x /usr/sbin/hostapd ]; then
         /usr/sbin/hostapd -s -g /var/run/hostapd/global -B -P /var/run/hostapd-global.pid >/dev/null 2>&1 || true
       fi

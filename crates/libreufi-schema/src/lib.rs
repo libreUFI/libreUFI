@@ -1037,6 +1037,61 @@ pub fn derive_ft_key_hex(
     hex::encode(&digest[..16])
 }
 
+/// Compute Ubiquiti Stock `ubntconf` per-SSID 4-hex `wlan_id` / default `mobility_domain`:
+/// first 2 bytes of SHA-1 over the 36-byte buffer `b"salt" || strncpy(zeros[32], ssid, 32)`.
+pub fn derive_unifi_wlan_id(ssid: &str) -> String {
+    let mut block = [0u8; 64];
+    block[..4].copy_from_slice(b"salt");
+    let ssid_bytes = ssid.as_bytes();
+    let copy_len = ssid_bytes.len().min(32);
+    block[4..4 + copy_len].copy_from_slice(&ssid_bytes[..copy_len]);
+    block[36] = 0x80;
+    block[56..64].copy_from_slice(&(36u64 * 8).to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            block[i * 4],
+            block[i * 4 + 1],
+            block[i * 4 + 2],
+            block[i * 4 + 3],
+        ]);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+
+    let h0 = 0x67452301u32;
+    let (mut a, mut b, mut c, mut d, mut e) = (
+        h0,
+        0xEFCDAB89u32,
+        0x98BADCFEu32,
+        0x10325476u32,
+        0xC3D2E1F0u32,
+    );
+    for (i, &wi) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+            20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+            _ => (b ^ c ^ d, 0xCA62C1D6u32),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(wi);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+    let out0 = h0.wrapping_add(a).to_be_bytes();
+    format!("{:02x}{:02x}", out0[0], out0[1])
+}
+
 pub fn schema_site_json() -> String {
     let schema = schema_for!(SiteConfig);
     serde_json::to_string_pretty(&schema).expect("serialize SiteConfig schema")
@@ -1117,5 +1172,20 @@ bands = ["6g"]
         assert_eq!(derive_bss_color("office", Some(42)), 42);
         assert_eq!(derive_bss_color("office", Some(0)), derive_bss_color("office", None));
         assert_eq!(derive_bss_color("office", Some(64)), derive_bss_color("office", None));
+    }
+
+    #[test]
+    fn derives_deterministic_unifi_wlan_id() {
+        let a = derive_unifi_wlan_id("CorpNet");
+        let b = derive_unifi_wlan_id("GuestNet");
+        assert_eq!(a.len(), 4);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(a, derive_unifi_wlan_id("CorpNet"));
+        assert_eq!(a, "39f4");
+        assert_eq!(b, "3c60");
+        assert_ne!(a, b);
+        let long_a = derive_unifi_wlan_id("0123456789abcdef0123456789abcdefEXTRA");
+        let long_b = derive_unifi_wlan_id("0123456789abcdef0123456789abcdef");
+        assert_eq!(long_a, long_b);
     }
 }

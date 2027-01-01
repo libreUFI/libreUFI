@@ -1,12 +1,12 @@
 use crate::backend::{detect_linux_hardware_mac, read_primary_ipv4};
 use libreufi_cfg::freq_mhz_to_channel;
 use libreufi_schema::{
-    derive_bss_color, format_mac, Band, DeviceConfig, MeshConfig, PmfMode, ResolvedRadio,
-    ResolvedWlan, RoleConfig, WlanSecurity,
+    derive_bss_color, derive_unifi_wlan_id, format_mac, Band, DeviceConfig, MeshConfig, PmfMode,
+    ResolvedRadio, ResolvedWlan, RoleConfig, WlanSecurity,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -199,6 +199,10 @@ fn derive_mld_mac(cfg: &DeviceConfig, mld_id: u8) -> String {
     format_mac(&b)
 }
 
+pub fn is_usable_own_ip(ip: &str) -> bool {
+    !ip.is_empty() && ip != "0.0.0.0" && ip != "192.168.1.20"
+}
+
 pub fn render_qsdk_wpa_supplicant_conf(mesh: &MeshConfig) -> String {
     let psk = mesh.passphrase.replace('"', "\\\"");
     let ssid = mesh.ssid.replace('"', "\\\"");
@@ -220,7 +224,6 @@ pub fn render_qsdk_wpa_supplicant_conf(mesh: &MeshConfig) -> String {
          \tpriority=1\n\
          \tssid_protection=0\n\
          \tmulti_ap_backhaul_sta=0\n\
-         \tbgscan=\"simple:180:-69:3600\"\n\
          }}\n"
     )
 }
@@ -266,6 +269,12 @@ pub fn render_qsdk_hostapd_vap_conf_ext(
         lines.push("vlan_bridge=br0.".to_string());
         lines.push(format!("vlan_file=/etc/hostapd/{vap}.vlan"));
     }
+
+    let wlan_id = w
+        .mobility_domain_override
+        .clone()
+        .unwrap_or_else(|| derive_unifi_wlan_id(&w.ssid));
+    lines.push(format!("wlan_id={wlan_id}"));
 
     let has_ft_key = w.ft_wildcard_key_hex.is_some();
     if w.fast_roaming_80211r && has_ft_key {
@@ -431,7 +440,7 @@ pub fn render_qsdk_hostapd_vap_conf_ext(
     lines.push("beacon_prot=0".to_string());
 
     if let Some(ip) = own_ip {
-        if !ip.is_empty() && ip != "0.0.0.0" {
+        if is_usable_own_ip(ip) {
             lines.push(format!("own_ip_addr={ip}"));
         }
     }
@@ -525,7 +534,7 @@ pub fn render_qsdk_vwire_ap_conf(
         format!("channel={channel}"),
     ];
     if let Some(ip) = own_ip {
-        if !ip.is_empty() && ip != "0.0.0.0" {
+        if is_usable_own_ip(ip) {
             lines.push(format!("own_ip_addr={ip}"));
         }
     }
@@ -595,7 +604,7 @@ pub fn render_qsdk_vwire_6g_ap_conf(
         format!("channel={channel}"),
     ];
     if let Some(ip) = own_ip {
-        if !ip.is_empty() && ip != "0.0.0.0" {
+        if is_usable_own_ip(ip) {
             lines.push(format!("own_ip_addr={ip}"));
         }
     }
@@ -746,6 +755,9 @@ fn ensure_bridge_and_daemons(cfg: &DeviceConfig) {
 
     let _ = fs::create_dir_all(HOSTAPD_CTRL_DIR);
     let _ = fs::create_dir_all("/var/run/wpa_supplicant");
+    for p in ["/var/run/peer_aps", "/var/run/peer_aps.lock"] {
+        let _ = OpenOptions::new().create(true).write(true).open(p);
+    }
     if !Path::new("/var/run/hostapd/global").exists() {
         let _ = Command::new("/usr/sbin/hostapd")
             .args([
@@ -1009,6 +1021,70 @@ pub fn set_qsdk_led_state(led_enabled: bool, locate: bool) {
     write_qsdk_led_state_at(Path::new("/"), led_enabled, locate);
 }
 
+/// Refresh `own_ip_addr=` in `/etc/hostapd/*.cfg` and live `hostapd` instances once `br0`
+/// acquires a real non-fallback IPv4 address. Returns true if any VAP config was updated.
+pub fn refresh_qsdk_own_ip_if_needed() -> bool {
+    if !is_qsdk_platform(Path::new("/")) {
+        return false;
+    }
+    let (own_ip, _) = read_primary_ipv4();
+    if !is_usable_own_ip(&own_ip) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir("/etc/hostapd") else {
+        return false;
+    };
+    let target_line = format!("own_ip_addr={own_ip}");
+    let mut updated_any = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("cfg") {
+            continue;
+        }
+        let Some(vap) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if raw.lines().any(|l| l == target_line) {
+            continue;
+        }
+        let mut replaced = false;
+        let mut lines: Vec<String> = raw
+            .lines()
+            .map(|l| {
+                if l.starts_with("own_ip_addr=") {
+                    replaced = true;
+                    target_line.clone()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        if !replaced {
+            lines.push(target_line.clone());
+        }
+        let body = format!("{}\n", lines.join("\n"));
+        if write_mode_600(path.to_str().unwrap_or_default(), &body).is_ok() {
+            run_cmd_quiet(
+                "hostapd_cli",
+                &[
+                    "-p",
+                    HOSTAPD_CTRL_DIR,
+                    "-i",
+                    vap,
+                    "set",
+                    "own_ip_addr",
+                    &own_ip,
+                ],
+            );
+            updated_any = true;
+        }
+    }
+    updated_any
+}
+
 /// Apply AP radios, user VAPs, and 4addr wireless mesh on QCA QSDK platforms.
 pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), String> {
     let RoleConfig::Ap {
@@ -1028,6 +1104,7 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
             && !expected.is_empty()
             && expected.iter().all(|v| vap_ready(v))
         {
+            let _ = refresh_qsdk_own_ip_if_needed();
             set_qsdk_led_state(*led_enabled, false);
             return Ok(());
         }
@@ -1209,6 +1286,13 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
                             "QSDK mesh uplink associated"
                         );
                         let _ = Command::new("killall").args(["-USR1", "udhcpc"]).status();
+                        for _ in 0..24 {
+                            let (ip, _) = read_primary_ipv4();
+                            if is_usable_own_ip(&ip) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(250));
+                        }
                         break;
                     }
                     thread::sleep(Duration::from_millis(500));
@@ -1246,7 +1330,7 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
     }
 
     let (own_ip, _) = read_primary_ipv4();
-    let own_ip_opt = (!own_ip.is_empty() && own_ip != "0.0.0.0").then_some(own_ip.as_str());
+    let own_ip_opt = is_usable_own_ip(&own_ip).then_some(own_ip.as_str());
     let _ = fs::create_dir_all("/etc/hostapd");
 
     // 2. Create and attach user AP VAPs across 2.4 / 5 / 6 GHz.
@@ -1598,6 +1682,18 @@ mod tests {
         let wpa = render_qsdk_wpa_supplicant_conf(&mesh);
         assert!(wpa.contains("key_mgmt=SAE FT-SAE WPA-PSK FT-PSK\n"));
         assert!(wpa.contains("ieee80211w=1\n"));
+        assert!(!wpa.contains("bgscan"));
+        let w2_expected_id = derive_unifi_wlan_id("Test-IoT");
+        assert!(conf.contains(&format!("wlan_id={w2_expected_id}\n")));
+        let mut w_other = w2.clone();
+        w_other.ssid = "Test-Guest".into();
+        let conf_other = render_qsdk_hostapd_vap_conf(&cfg, "wifi0ap1", &w_other, 1, 20, Some("192.168.1.20"));
+        assert!(conf_other.contains(&format!("wlan_id={}\n", derive_unifi_wlan_id("Test-Guest"))));
+        assert_ne!(w2_expected_id, derive_unifi_wlan_id("Test-Guest"));
+        assert!(!conf_other.contains("own_ip_addr=192.168.1.20"));
+        assert!(!is_usable_own_ip("192.168.1.20"));
+        assert!(!is_usable_own_ip("0.0.0.0"));
+        assert!(is_usable_own_ip("192.0.2.10"));
         let vap = render_qsdk_vwire_ap_conf(&cfg, &mesh, 44, 80, Some("192.0.2.10"));
         assert!(vap.contains("ubnt_vwire=1\n"));
         assert!(vap.contains("wds_sta=1\n"));

@@ -507,7 +507,11 @@ pub fn render_device_artifacts_with_uplink(
                     }
                 }
                 if w.fast_roaming_80211r {
-                    h.push_str(&format!("mobility_domain={}\n", cfg.roaming_domain));
+                    let md = w
+                        .mobility_domain_override
+                        .as_deref()
+                        .unwrap_or(&cfg.roaming_domain);
+                    h.push_str(&format!("mobility_domain={md}\n"));
                     h.push_str(&format!("nas_identifier={}\n", w.nas_identifier));
                     h.push_str(&format!("r1_key_holder={}\n", w.r1_key_holder.replace(':', "")));
                     h.push_str("ft_over_ds=0\n");

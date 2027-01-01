@@ -546,7 +546,7 @@ if [ -x /usr/sbin/cfg80211tool ] && [ ! -x /sbin/wifi ]; then
   [ "$SEEN_VAP" -eq 0 ] && MCAST=""
   COLOR="$(awk -F= '/^he_bss_color=/{print $2; exit}' /etc/hostapd/wifi1ap0.cfg 2>/dev/null || echo "")"
   AQL=""
-  FTBAD="$(logread 2>/dev/null | grep -E '2027.*FT: bad ts' | wc -l | tr -d ' ')"
+  FTBAD="$(logread 2>/dev/null | grep -E '202[6-9].*(FT: bad ts|FT\(RRB\): Failed|peer_ap: cannot open)' | wc -l | tr -d ' ')"
   DFS_OK="1"
 else
   PLAT="openwrt"

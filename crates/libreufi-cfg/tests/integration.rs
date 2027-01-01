@@ -577,3 +577,62 @@ aaa.2.wpa.psk=correcthorsebatterystaple
     assert!(w_default.rrm_80211k);
     assert!(!w_disabled.rrm_80211k);
 }
+
+#[test]
+fn unifi_system_cfg_derives_per_ssid_mobility_domain_and_honors_override() {
+    let site = parse_site_str(TWO_AP_SITE, false).unwrap();
+    let base = compile_site_device(&site, "ap-1", true).unwrap();
+    let sys_cfg = r#"
+radio.1.status=enabled
+radio.1.phyname=wifi1
+radio.1.channel=44
+radio.1.ieee_mode=11naht80
+wireless.1.status=enabled
+wireless.1.devname=wifi1ap0
+wireless.1.parent=wifi1
+wireless.1.ssid=CorpNet
+wireless.1.security=wpapsk
+aaa.1.status=enabled
+aaa.1.devname=wifi1ap0
+aaa.1.ft.status=enabled
+aaa.1.wpa.psk=correcthorsebatterystaple
+wireless.2.status=enabled
+wireless.2.devname=wifi1ap1
+wireless.2.parent=wifi1
+wireless.2.ssid=GuestNet
+wireless.2.security=wpapsk
+aaa.2.status=enabled
+aaa.2.devname=wifi1ap1
+aaa.2.ft.status=enabled
+aaa.2.wpa.psk=correcthorsebatterystaple
+wireless.3.status=enabled
+wireless.3.devname=wifi1ap2
+wireless.3.parent=wifi1
+wireless.3.ssid=CustomMd
+wireless.3.security=wpapsk
+aaa.3.status=enabled
+aaa.3.devname=wifi1ap2
+aaa.3.ft.status=enabled
+aaa.3.mobility_domain=Ab12
+aaa.3.wpa.psk=correcthorsebatterystaple
+"#;
+    let parsed = parse_unifi_system_cfg(sys_cfg, None, &base).unwrap();
+    let RoleConfig::Ap { wlans, .. } = &parsed.role_config else {
+        panic!("expected AP role");
+    };
+    let w_corp = wlans.iter().find(|w| w.ssid == "CorpNet").unwrap();
+    let w_guest = wlans.iter().find(|w| w.ssid == "GuestNet").unwrap();
+    let w_custom = wlans.iter().find(|w| w.ssid == "CustomMd").unwrap();
+    let corp_expected = libreufi_schema::derive_unifi_wlan_id("CorpNet");
+    let guest_expected = libreufi_schema::derive_unifi_wlan_id("GuestNet");
+    assert_eq!(w_corp.mobility_domain_override.as_deref(), Some(corp_expected.as_str()));
+    assert_eq!(w_guest.mobility_domain_override.as_deref(), Some(guest_expected.as_str()));
+    assert_ne!(w_corp.mobility_domain_override, w_guest.mobility_domain_override);
+    assert_eq!(w_custom.mobility_domain_override.as_deref(), Some("ab12"));
+
+    let art = render_device_artifacts(&parsed);
+    let h5 = art.hostapd_confs.get("hostapd-5g.conf").unwrap();
+    assert!(h5.contains(&format!("mobility_domain={corp_expected}\n")));
+    assert!(h5.contains(&format!("mobility_domain={guest_expected}\n")));
+    assert!(h5.contains("mobility_domain=ab12\n"));
+}
