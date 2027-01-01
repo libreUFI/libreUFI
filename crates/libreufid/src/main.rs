@@ -140,6 +140,18 @@ fn inform_state_path(state_dir: &Path) -> PathBuf {
     state_dir.join("inform-session.json")
 }
 
+fn read_local_build_id(root_prefix: &Path) -> Option<String> {
+    for rel in ["etc/libreufi/build-id", "etc/libreufi/version"] {
+        if let Ok(raw) = fs::read_to_string(root_prefix.join(rel)) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn load_inform_session(state_dir: &Path, cfg: Option<&DeviceConfig>) -> Option<InformSessionState> {
     let p = inform_state_path(state_dir);
     if p.exists() {
@@ -504,7 +516,21 @@ async fn run_daemon(
     }
 
     let initial_cfg = commit.active_config().await?;
-    let inform_session = load_inform_session(&state_dir, initial_cfg.as_ref());
+    let mut inform_session = load_inform_session(&state_dir, initial_cfg.as_ref());
+    if backend_kind == BackendKind::Native {
+        if let (Some(ref mut sess), Some(bid)) = (&mut inform_session, read_local_build_id(&root_prefix)) {
+            if sess.adopted && sess.compiled_by_build.as_deref() != Some(bid.as_str()) {
+                info!(
+                    previous = ?sess.compiled_by_build,
+                    current = %bid,
+                    "firmware build changed; resetting inform cfgversion to trigger fresh controller compile"
+                );
+                sess.cfgversion = "0000000000000000".to_string();
+                sess.compiled_by_build = Some(bid);
+                save_inform_session(&state_dir, sess);
+            }
+        }
+    }
     let hw_mac = if backend_kind == BackendKind::Native {
         detect_linux_hardware_mac(&root_prefix)
     } else {

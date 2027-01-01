@@ -160,6 +160,9 @@ pub fn compile_site_device(
                     aql_threshold_us: None,
                     txq_limit_pkts: None,
                     txq_memory_limit_bytes: None,
+                    bss_color: None,
+                    punct_bitmap: None,
+                    mbssid_ema: None,
                 });
                 radios.push(ResolvedRadio {
                     band: *band,
@@ -173,6 +176,9 @@ pub fn compile_site_device(
                     aql_threshold_us: rc.aql_threshold_us,
                     txq_limit_pkts: rc.txq_limit_pkts,
                     txq_memory_limit_bytes: rc.txq_memory_limit_bytes,
+                    bss_color: rc.bss_color,
+                    punct_bitmap: rc.punct_bitmap,
+                    mbssid_ema: rc.mbssid_ema,
                 });
             }
 
@@ -281,6 +287,8 @@ pub fn compile_site_device(
                         wds: false,
                         mobility_domain_override: None,
                         ft_wildcard_key_hex: None,
+                        dtim_period: wdef.dtim_period,
+                        mld_id: wdef.mld_id,
                     });
                 }
             }

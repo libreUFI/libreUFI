@@ -261,6 +261,7 @@ stdenv.mkDerivation {
     chmod 755 rootfs/etc rootfs/etc/ssh rootfs/etc/ssh/principals
     [ ! -f rootfs/etc/ssh/authorized_keys ] || chmod 600 rootfs/etc/ssh/authorized_keys
     echo "libreufi-0.1.0-openwrt-${releaseTag}" > rootfs/etc/libreufi/version
+    basename "$out" > rootfs/etc/libreufi/build-id
 
     cat > rootfs/usr/sbin/libreufi-bind-radios <<'EOF'
     #!/usr/bin/env ucode

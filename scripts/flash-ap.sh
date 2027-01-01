@@ -20,7 +20,10 @@ Options:
   --interactive-ssh     Allow interactive password SSH with ControlMaster multiplexing
   --uboot-image <file>  Optional unlocked U-Boot MBN ELF for u6-pro when stock 8.9.6+ U-Boot ignores u-boot-env
   --stock-slot0-image <file>  Optional 8.x U6-Pro 0:HLOS FIT or UBNT/OPEN container to update Slot 0 before flashing Slot 1
-  --switch-slot <stock|libreufi>  Flip dual-boot slot (u7-pro-xg / u7-pro-xgs) and reboot without reflashing
+  --switch-slot <prev|0|1|stock|libreufi>  Flip dual-boot slot (u7-pro-xg / u7-pro-xgs) and reboot without reflashing
+  --sync-backup-slot    Copy active confirmed libreUFI FIT into inactive slot without rebooting
+  --restore-stock <file>  Flash official stock FIT/container to inactive slot (or Slot 0), verify, and reboot into stock
+  --force-unconfirmed   Allow U7 A/B upgrade even if active build has not written boot-confirmed yet
   --execute             Perform the guarded flash after preflight and backup succeed
   -h, --help            Show this help message
 EOF
@@ -36,6 +39,9 @@ INTERACTIVE_SSH="false"
 UBOOT_IMAGE=""
 STOCK_SLOT0_IMAGE=""
 SWITCH_SLOT=""
+SYNC_BACKUP_SLOT="false"
+RESTORE_STOCK=""
+FORCE_UNCONFIRMED="false"
 EXECUTE="false"
 
 while [ "$#" -gt 0 ]; do
@@ -50,6 +56,9 @@ while [ "$#" -gt 0 ]; do
     --uboot-image) UBOOT_IMAGE="${2:-}"; shift 2 ;;
     --stock-slot0-image) STOCK_SLOT0_IMAGE="${2:-}"; shift 2 ;;
     --switch-slot) SWITCH_SLOT="${2:-}"; shift 2 ;;
+    --sync-backup-slot) SYNC_BACKUP_SLOT="true"; shift ;;
+    --restore-stock) RESTORE_STOCK="${2:-}"; shift 2 ;;
+    --force-unconfirmed) FORCE_UNCONFIRMED="true"; shift ;;
     --execute) EXECUTE="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
@@ -520,20 +529,20 @@ PRESERVE_EOF
     if [ "$PRESERVE_ARCHIVE" != "none" ] && [ -n "$PRESERVE_ARCHIVE" ]; then
       echo "Launching sysupgrade -f $PRESERVE_ARCHIVE (preserving adoption state and SSH host key)..."
       set +e
-      ssh "${SSH_OPTS[@]}" "$TARGET" "sysupgrade -f '$PRESERVE_ARCHIVE' '$REMOTE_IMG'"
+      ssh "${SSH_OPTS[@]}" -o ServerAliveInterval=3 -o ServerAliveCountMax=2 "$TARGET" "sysupgrade -f '$PRESERVE_ARCHIVE' '$REMOTE_IMG'"
       rc=$?
       set -e
     else
       echo "Launching sysupgrade -n (no prior state files found)..."
       set +e
-      ssh "${SSH_OPTS[@]}" "$TARGET" "sysupgrade -n '$REMOTE_IMG'"
+      ssh "${SSH_OPTS[@]}" -o ServerAliveInterval=3 -o ServerAliveCountMax=2 "$TARGET" "sysupgrade -n '$REMOTE_IMG'"
       rc=$?
       set -e
     fi
   else
     echo "Launching sysupgrade -n (fresh libreUFI config)..."
     set +e
-    ssh "${SSH_OPTS[@]}" "$TARGET" "sysupgrade -n '$REMOTE_IMG'"
+    ssh "${SSH_OPTS[@]}" -o ServerAliveInterval=3 -o ServerAliveCountMax=2 "$TARGET" "sysupgrade -n '$REMOTE_IMG'"
     rc=$?
     set -e
   fi
@@ -1114,15 +1123,22 @@ PY
 }
 
 if [ -n "$SWITCH_SLOT" ]; then
-  if [ "$SWITCH_SLOT" != "stock" ] && [ "$SWITCH_SLOT" != "libreufi" ]; then
-    echo "error: --switch-slot must be 'stock' or 'libreufi'" >&2
-    exit 1
-  fi
+  case "$SWITCH_SLOT" in
+    prev|0|1|stock|libreufi) ;;
+    *)
+      echo "error: --switch-slot must be 'prev', '0', '1', 'stock', or 'libreufi'" >&2
+      exit 1
+      ;;
+  esac
   TARGET_SLOT="$(ssh "${SSH_OPTS[@]}" "$TARGET" sh -s -- "$SWITCH_SLOT" "$CMDLINE" <<'SLOT_EOF'
 set -eu
 WANT="$1"
 CMDLINE="$2"
-if [ "$WANT" = "stock" ] && [ -s /tmp/log/.libreufi/state/stock-fallback-slot ]; then
+if [ "$WANT" = "0" ] || [ "$WANT" = "1" ]; then
+  echo "$WANT"
+elif [ "$WANT" = "prev" ] && [ -s /tmp/log/.libreufi/state/fallback-slot ]; then
+  cat /tmp/log/.libreufi/state/fallback-slot | tr -d ' \r\n'
+elif [ "$WANT" = "stock" ] && [ -s /tmp/log/.libreufi/state/stock-fallback-slot ]; then
   cat /tmp/log/.libreufi/state/stock-fallback-slot | tr -d ' \r\n'
 elif [ "$WANT" = "stock" ] && [ -s /tmp/log/libreufi/state/stock-fallback-slot ]; then
   cat /tmp/log/libreufi/state/stock-fallback-slot | tr -d ' \r\n'
@@ -1184,19 +1200,14 @@ SW_EOF
   exit 0
 fi
 
-if [ "$IS_LIBREUFI" = "yes" ]; then
-  echo "error: target is already running libreUFI; switch back to stock first or update manually" >&2
-  exit 1
-fi
-
 case "$CMDLINE" in
   *ubntbootid=1*)
-    STOCK_SLOT=1; STOCK_DEV="/dev/mmcblk0p2"
-    LIBREUFI_SLOT=0; INACTIVE_DEV="/dev/mmcblk0p1"
+    ACTIVE_SLOT=1; ACTIVE_DEV="/dev/mmcblk0p2"
+    INACTIVE_SLOT=0; INACTIVE_DEV="/dev/mmcblk0p1"
     ;;
   *ubntbootid=0*)
-    STOCK_SLOT=0; STOCK_DEV="/dev/mmcblk0p1"
-    LIBREUFI_SLOT=1; INACTIVE_DEV="/dev/mmcblk0p2"
+    ACTIVE_SLOT=0; ACTIVE_DEV="/dev/mmcblk0p1"
+    INACTIVE_SLOT=1; INACTIVE_DEV="/dev/mmcblk0p2"
     ;;
   *)
     echo "error: could not determine ubntbootid from /proc/cmdline ($CMDLINE)" >&2
@@ -1204,11 +1215,153 @@ case "$CMDLINE" in
     ;;
 esac
 
-STOCK_MAGIC="$(ssh "${SSH_OPTS[@]}" "$TARGET" "hexdump -v -n 4 -e '1/1 \"%02x\"' '$STOCK_DEV' 2>/dev/null || true")"
-if [ "$STOCK_MAGIC" != "d00dfeed" ]; then
-  echo "error: active stock slot $STOCK_SLOT ($STOCK_DEV) lacks FIT magic d00dfeed (got '$STOCK_MAGIC')" >&2
+if [ -n "$RESTORE_STOCK" ]; then
+  if [ ! -s "$RESTORE_STOCK" ]; then
+    echo "error: missing or empty --restore-stock file '$RESTORE_STOCK'" >&2
+    exit 1
+  fi
+  STOCK_FIT="$WORK_TMP/restore-stock.fit"
+  python3 - "$RESTORE_STOCK" "$STOCK_FIT" "$MAX_BYTES" <<'RST_PY'
+import struct, sys
+from pathlib import Path
+src = Path(sys.argv[1]).read_bytes()
+dst = Path(sys.argv[2])
+max_b = int(sys.argv[3])
+if src[:4] == b"\xd0\x0d\xfe\xed":
+    fit = src
+elif src.startswith(b"UBNT") or src.startswith(b"OPEN"):
+    off = None
+    for i in range(4, min(len(src) - 64, 4096)):
+        if src[i:i+4] in (b"PART", b"EMMC"):
+            dsz = struct.unpack(">I", src[i+48:i+52])[0]
+            if dsz > 0 and i + 56 + dsz <= len(src):
+                off = i
+                break
+    if off is None:
+        raise SystemExit("error: could not locate PART/EMMC chunks in --restore-stock")
+    fit = None
+    while off + 56 <= len(src):
+        tag = src[off:off+4]
+        if tag in (b"END.", b"ENDS") or tag not in (b"PART", b"EMMC"):
+            break
+        name = src[off+4:off+36].split(b"\x00", 1)[0].decode("ascii", "replace")
+        dsz = struct.unpack(">I", src[off+48:off+52])[0]
+        if name in ("kernel0", "0:HLOS"):
+            fit = src[off+56:off+56+dsz]
+            break
+        off += 56 + dsz + 8
+    if fit is None:
+        raise SystemExit("error: UBNT/OPEN container lacks kernel0/0:HLOS")
+else:
+    raise SystemExit("error: --restore-stock must be a FIT or UBNT/OPEN container")
+if fit[:4] != b"\xd0\x0d\xfe\xed" or len(fit) > max_b:
+    raise SystemExit("error: invalid extracted stock FIT")
+dst.write_bytes(fit)
+RST_PY
+  STOCK_SZ="$(file_size "$STOCK_FIT")"
+  STOCK_SHA="$(sha256_file "$STOCK_FIT")"
+  BS_FILE="$WORK_TMP/bs-stock-restore.bin"
+  write_stock_bs8 "$INACTIVE_SLOT" "$BS_FILE"
+  BS_SHA="$(sha256_file "$BS_FILE")"
+  echo "Uploading official stock FIT ($STOCK_SZ B) to restore into slot $INACTIVE_SLOT ($INACTIVE_DEV)..."
+  ssh "${SSH_OPTS[@]}" "$TARGET" "cat > /tmp/libreufi-restore-stock.fit" < "$STOCK_FIT"
+  ssh "${SSH_OPTS[@]}" "$TARGET" "cat > /tmp/libreufi-bs-restore.bin" < "$BS_FILE"
+  ssh "${SSH_OPTS[@]}" "$TARGET" sh -s -- "$INACTIVE_DEV" "$STOCK_SZ" "$STOCK_SHA" "$BS_DEV" "$BS_SHA" <<'RST_EOF'
+set -eu
+FITDEV="$1"; FITSZ="$2"; FITSHA="$3"; BSDEV="$4"; BSSHA="$5"
+UP_SHA="$(sha256sum /tmp/libreufi-restore-stock.fit | awk '{print $1}')"
+if [ "$UP_SHA" != "$FITSHA" ]; then
+  echo "error: stock FIT upload SHA-256 mismatch ($UP_SHA != $FITSHA)" >&2
   exit 1
 fi
+if command -v blockdev >/dev/null 2>&1; then
+  for _bdev in /dev/mmcblk0 "$FITDEV" "$BSDEV"; do
+    blockdev --setrw "$_bdev"
+  done
+fi
+dd if=/tmp/libreufi-restore-stock.fit of="$FITDEV" bs=1M conv=fsync
+sync
+CHK_F="$(head -c "$FITSZ" "$FITDEV" | sha256sum | awk '{print $1}')"
+if [ "$CHK_F" != "$FITSHA" ]; then
+  rm -f /tmp/libreufi-restore-stock.fit /tmp/libreufi-bs-restore.bin
+  echo "error: stock FIT readback SHA-256 mismatch on $FITDEV" >&2
+  exit 1
+fi
+dd if=/tmp/libreufi-bs-restore.bin of="$BSDEV" bs=8 count=1 conv=fsync
+sync
+CHK_B="$(head -c 8 "$BSDEV" | sha256sum | awk '{print $1}')"
+if [ "$CHK_B" != "$BSSHA" ]; then
+  echo "error: bs readback SHA-256 mismatch on $BSDEV" >&2
+  exit 1
+fi
+rm -f /tmp/libreufi-restore-stock.fit /tmp/libreufi-bs-restore.bin
+echo "Verified stock FIT and bs readback. Rebooting into stock UniFi OS..."
+( sleep 1; sync; reboot ) >/dev/null 2>&1 &
+RST_EOF
+  echo "Done. Rebooting $MODEL into stock UniFi OS (slot $INACTIVE_SLOT)."
+  exit 0
+fi
+
+ACTIVE_MAGIC="$(ssh "${SSH_OPTS[@]}" "$TARGET" "hexdump -v -n 4 -e '1/1 \"%02x\"' '$ACTIVE_DEV' 2>/dev/null || true")"
+if [ "$ACTIVE_MAGIC" != "d00dfeed" ]; then
+  echo "error: active slot $ACTIVE_SLOT ($ACTIVE_DEV) lacks FIT magic d00dfeed (got '$ACTIVE_MAGIC')" >&2
+  exit 1
+fi
+
+if [ "$IS_LIBREUFI" = "yes" ] && [ "$FORCE_UNCONFIRMED" != "true" ]; then
+  CONFIRM_OK="$(ssh "${SSH_OPTS[@]}" "$TARGET" '
+    B="$(cat /etc/libreufi/build-id 2>/dev/null || true)"
+    C="$(cat /tmp/log/.libreufi/state/boot-confirmed 2>/dev/null || true)"
+    [ -n "$B" ] && [ "$B" = "$C" ] && echo yes || echo "no:$B:$C"
+  ')"
+  if [ "$CONFIRM_OK" != "yes" ]; then
+    echo "error: active libreUFI build is not boot-confirmed ($CONFIRM_OK); wait for boot-guard or pass --force-unconfirmed" >&2
+    exit 1
+  fi
+fi
+
+if [ "$SYNC_BACKUP_SLOT" = "true" ]; then
+  if [ "$IS_LIBREUFI" != "yes" ]; then
+    echo "error: --sync-backup-slot requires the target to be booted in confirmed libreUFI" >&2
+    exit 1
+  fi
+  echo "Syncing backup slot $INACTIVE_SLOT ($INACTIVE_DEV) with $IMAGE_PATH ($IMG_SIZE B) without rebooting..."
+  ssh "${SSH_OPTS[@]}" "$TARGET" "cat > /tmp/libreufi-sync.fit" < "$IMAGE_PATH"
+  ssh "${SSH_OPTS[@]}" "$TARGET" sh -s -- "$INACTIVE_DEV" "$IMG_SIZE" "$LOCAL_SHA" "$ACTIVE_SLOT" "$INACTIVE_SLOT" <<'SYNC_EOF'
+set -eu
+FITDEV="$1"; FITSZ="$2"; FITSHA="$3"; ASLOT="$4"; BSLOT="$5"
+UP_SHA="$(sha256sum /tmp/libreufi-sync.fit | awk '{print $1}')"
+if [ "$UP_SHA" != "$FITSHA" ]; then
+  rm -f /tmp/libreufi-sync.fit
+  echo "error: sync FIT upload SHA-256 mismatch ($UP_SHA != $FITSHA)" >&2
+  exit 1
+fi
+if command -v blockdev >/dev/null 2>&1; then
+  for _bdev in /dev/mmcblk0 "$FITDEV"; do
+    blockdev --setrw "$_bdev"
+  done
+fi
+dd if=/tmp/libreufi-sync.fit of="$FITDEV" bs=1M conv=fsync
+sync
+CHK_F="$(head -c "$FITSZ" "$FITDEV" | sha256sum | awk '{print $1}')"
+rm -f /tmp/libreufi-sync.fit
+if [ "$CHK_F" != "$FITSHA" ]; then
+  echo "error: sync FIT readback SHA-256 mismatch on $FITDEV ($CHK_F != $FITSHA)" >&2
+  exit 1
+fi
+printf '%s\n' "$BSLOT" > /tmp/log/.libreufi/state/fallback-slot
+printf '%s\n' "$BSLOT" > /tmp/log/.libreufi/state/stock-fallback-slot
+printf '%s\n' "$ASLOT" > /tmp/log/.libreufi/state/libreufi-slot
+sync
+echo "Verified backup slot $BSLOT ($FITDEV) readback ($CHK_F)."
+SYNC_EOF
+  echo "Done. Both slots on $MODEL hold verified libreUFI images (active=$ACTIVE_SLOT, backup=$INACTIVE_SLOT)."
+  exit 0
+fi
+
+STOCK_SLOT="$ACTIVE_SLOT"
+STOCK_DEV="$ACTIVE_DEV"
+LIBREUFI_SLOT="$INACTIVE_SLOT"
 
 PUBKEY_PATH="$BUNDLE_DIR/udb_ipq53xx.pub.pem"
 LIBREUFID_PATH="$BUNDLE_DIR/libreufid"
@@ -1241,8 +1394,13 @@ cargo run --quiet --manifest-path "$REPO_ROOT/Cargo.toml" --bin libreufi -- \
   --output "$REKEYED_UBOOT"
 UBOOT_SZ="$(file_size "$REKEYED_UBOOT")"
 UBOOT_SHA="$(sha256_file "$REKEYED_UBOOT")"
+CUR_UBOOT_SHA="$(sha256_file "$BACKUP_DIR/uboot.bin")"
+NEED_UBOOT_WRITE="yes"
+if [ "$UBOOT_SHA" = "$CUR_UBOOT_SHA" ]; then
+  NEED_UBOOT_WRITE="no"
+  echo "Dual-key u-boot already matches bundle signing key; skipping SPI-NOR write."
+fi
 
-echo "Uploading dual-key U-Boot ($UBOOT_SZ B), FIT ($IMG_SIZE B), libreufid, and seed config..."
 REMOTE_UBOOT_NEW="/tmp/libreufi-uboot.rekeyed.elf"
 REMOTE_UBOOT_ORIG="/tmp/libreufi-uboot.orig.elf"
 REMOTE_FIT="/tmp/libreufi-u7.fit"
@@ -1253,43 +1411,59 @@ write_stock_bs8 "$LIBREUFI_SLOT" "$BS_FILE"
 BS_SHA="$(sha256_file "$BS_FILE")"
 REMOTE_BS="/tmp/libreufi-bs.bin"
 
-ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_UBOOT_NEW'" < "$REKEYED_UBOOT"
-ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_UBOOT_ORIG'" < "$BACKUP_DIR/uboot.bin"
+if [ "$NEED_UBOOT_WRITE" = "yes" ]; then
+  echo "Uploading dual-key U-Boot ($UBOOT_SZ B), FIT ($IMG_SIZE B), and bootsel..."
+  ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_UBOOT_NEW'" < "$REKEYED_UBOOT"
+  ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_UBOOT_ORIG'" < "$BACKUP_DIR/uboot.bin"
+  REMOTE_UBOOT_SHA="$(ssh "${SSH_OPTS[@]}" "$TARGET" "sha256sum '$REMOTE_UBOOT_NEW' | awk '{print \$1}'")"
+  if [ "$REMOTE_UBOOT_SHA" != "$UBOOT_SHA" ]; then
+    echo "error: remote u-boot upload SHA-256 verification failed; aborting before any write" >&2
+    exit 1
+  fi
+else
+  echo "Uploading FIT ($IMG_SIZE B) and bootsel for 1-reboot A/B OTA..."
+fi
+
 ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_FIT'" < "$IMAGE_PATH"
-ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_LIBREUFID' && chmod 755 '$REMOTE_LIBREUFID'" < "$LIBREUFID_PATH"
-ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_SEED'" < "$SEED_CFG_PATH"
 ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_BS'" < "$BS_FILE"
+if [ "$IS_LIBREUFI" != "yes" ]; then
+  ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_LIBREUFID' && chmod 755 '$REMOTE_LIBREUFID'" < "$LIBREUFID_PATH"
+  ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_SEED'" < "$SEED_CFG_PATH"
+fi
 
 REMOTE_FIT_SHA="$(ssh "${SSH_OPTS[@]}" "$TARGET" "sha256sum '$REMOTE_FIT' | awk '{print \$1}'")"
-REMOTE_UBOOT_SHA="$(ssh "${SSH_OPTS[@]}" "$TARGET" "sha256sum '$REMOTE_UBOOT_NEW' | awk '{print \$1}'")"
-if [ "$REMOTE_FIT_SHA" != "$LOCAL_SHA" ] || [ "$REMOTE_UBOOT_SHA" != "$UBOOT_SHA" ]; then
-  echo "error: remote upload SHA-256 verification failed; aborting before any write" >&2
+if [ "$REMOTE_FIT_SHA" != "$LOCAL_SHA" ]; then
+  echo "error: remote FIT upload SHA-256 verification failed; aborting before any write" >&2
   exit 1
 fi
 
-echo "Flashing dual-key u-boot ($UBOOT_DEV), libreUFI FIT to slot $LIBREUFI_SLOT ($INACTIVE_DEV; stock slot $STOCK_SLOT untouched), bootstrapping /tmp/log/libreufi/state, and switching bs..."
+echo "Flashing libreUFI FIT to inactive slot $LIBREUFI_SLOT ($INACTIVE_DEV; keeping active slot $ACTIVE_SLOT intact) and switching bs..."
 ssh "${SSH_OPTS[@]}" "$TARGET" sh -s -- \
   "$UBOOT_DEV" "$REMOTE_UBOOT_NEW" "$REMOTE_UBOOT_ORIG" "$UBOOT_SZ" "$UBOOT_SHA" \
   "$INACTIVE_DEV" "$REMOTE_FIT" "$IMG_SIZE" "$LOCAL_SHA" \
   "$BS_DEV" "$REMOTE_BS" "$BS_SHA" \
-  "$STOCK_SLOT" "$LIBREUFI_SLOT" "$REMOTE_LIBREUFID" "$REMOTE_SEED" <<'U7_EXEC_EOF'
+  "$STOCK_SLOT" "$LIBREUFI_SLOT" "$REMOTE_LIBREUFID" "$REMOTE_SEED" \
+  "$NEED_UBOOT_WRITE" "$IS_LIBREUFI" <<'U7_EXEC_EOF'
 set -eu
 UBOOTDEV="$1"; RUNEW="$2"; RUORIG="$3"; USZ="$4"; USHA="$5"
 FITDEV="$6"; RFIT="$7"; FITSZ="$8"; FITSHA="$9"
 BSDEV="${10}"; RBS="${11}"; BSSHA="${12}"
 SSLOT="${13}"; LSLOT="${14}"; RLF="${15}"; RSEED="${16}"
+NEED_UB="${17}"; IS_LU="${18}"
 
-[ -x /sbin/mtd ] || { echo "error: /sbin/mtd missing" >&2; exit 1; }
-/sbin/mtd unlock u-boot 2>/dev/null || true
-/sbin/mtd write "$RUNEW" u-boot
-CHK_U="$(head -c "$USZ" "$UBOOTDEV" | sha256sum | awk '{print $1}')"
-if [ "$CHK_U" != "$USHA" ]; then
-  /sbin/mtd write "$RUORIG" u-boot || true
-  rm -f "$RUNEW" "$RUORIG" "$RFIT" "$RBS" "$RLF" "$RSEED"
-  echo "error: u-boot readback SHA-256 mismatch ($CHK_U != $USHA); original u-boot restored" >&2
-  exit 1
+if [ "$NEED_UB" = "yes" ]; then
+  [ -x /sbin/mtd ] || { echo "error: /sbin/mtd missing" >&2; exit 1; }
+  /sbin/mtd unlock u-boot 2>/dev/null || true
+  /sbin/mtd write "$RUNEW" u-boot
+  CHK_U="$(head -c "$USZ" "$UBOOTDEV" | sha256sum | awk '{print $1}')"
+  if [ "$CHK_U" != "$USHA" ]; then
+    /sbin/mtd write "$RUORIG" u-boot || true
+    rm -f "$RUNEW" "$RUORIG" "$RFIT" "$RBS" "$RLF" "$RSEED"
+    echo "error: u-boot readback SHA-256 mismatch ($CHK_U != $USHA); original u-boot restored" >&2
+    exit 1
+  fi
+  echo "Verified dual-key u-boot readback ($CHK_U)."
 fi
-echo "Verified dual-key u-boot readback ($CHK_U)."
 
 if command -v blockdev >/dev/null 2>&1; then
   for _bdev in /dev/mmcblk0 "$FITDEV" "$BSDEV"; do
@@ -1321,15 +1495,20 @@ if [ -d /tmp/log/libreufi ] && [ ! -L /tmp/log/libreufi ]; then
   rm -rf /tmp/log/libreufi
 fi
 ln -sfn .libreufi /tmp/log/libreufi
-if [ ! -s /tmp/log/.libreufi/state/uboot.stock.bin ]; then
-  cp "$RUORIG" /tmp/log/.libreufi/state/uboot.stock.bin
-  chmod 600 /tmp/log/.libreufi/state/uboot.stock.bin
+if [ "$IS_LU" != "yes" ]; then
+  if [ -s "$RUORIG" ] && [ ! -s /tmp/log/.libreufi/state/uboot.stock.bin ]; then
+    cp "$RUORIG" /tmp/log/.libreufi/state/uboot.stock.bin
+    chmod 600 /tmp/log/.libreufi/state/uboot.stock.bin
+  fi
+  "$RLF" bootstrap-stock \
+    --state-dir /tmp/log/.libreufi/state \
+    --seed-config "$RSEED" \
+    --system-cfg /tmp/system.cfg \
+    --mgmt-cfg /etc/persistent/cfg/mgmt
+else
+  echo "Preserving existing libreUFI state (active.json + inform-session.json) across A/B OTA."
 fi
-"$RLF" bootstrap-stock \
-  --state-dir /tmp/log/.libreufi/state \
-  --seed-config "$RSEED" \
-  --system-cfg /tmp/system.cfg \
-  --mgmt-cfg /etc/persistent/cfg/mgmt
+printf '%s\n' "$SSLOT" > /tmp/log/.libreufi/state/fallback-slot
 printf '%s\n' "$SSLOT" > /tmp/log/.libreufi/state/stock-fallback-slot
 printf '%s\n' "$LSLOT" > /tmp/log/.libreufi/state/libreufi-slot
 rm -f /tmp/log/.libreufi/state/boot-confirmed /tmp/log/.libreufi/boot-guard-revert.log
@@ -1342,8 +1521,8 @@ if [ "$CHK_B" != "$BSSHA" ]; then
   echo "error: bs readback SHA-256 mismatch on $BSDEV ($CHK_B != $BSSHA)" >&2
   exit 1
 fi
-echo "Verified bs readback ($CHK_B). Rebooting into libreUFI slot $LSLOT (stock slot $SSLOT preserved)..."
+echo "Verified bs readback ($CHK_B). Rebooting into libreUFI slot $LSLOT (fallback slot $SSLOT preserved)..."
 rm -f "$RUNEW" "$RUORIG" "$RFIT" "$RBS" "$RLF" "$RSEED"
 ( sleep 1; sync; reboot ) >/dev/null 2>&1 &
 U7_EXEC_EOF
-echo "Done. Rebooting $MODEL into libreUFI slot $LIBREUFI_SLOT (stock 8.9.6 preserved in slot $STOCK_SLOT; 240s boot-guard active)."
+echo "Done. Rebooting $MODEL into libreUFI slot $LIBREUFI_SLOT (fallback slot $STOCK_SLOT preserved; 240s boot-guard active)."

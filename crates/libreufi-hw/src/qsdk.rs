@@ -1,8 +1,8 @@
 use crate::backend::{detect_linux_hardware_mac, read_primary_ipv4};
 use libreufi_cfg::freq_mhz_to_channel;
 use libreufi_schema::{
-    format_mac, Band, DeviceConfig, MeshConfig, PmfMode, ResolvedRadio, ResolvedWlan, RoleConfig,
-    WlanSecurity,
+    derive_bss_color, format_mac, Band, DeviceConfig, MeshConfig, PmfMode, ResolvedRadio,
+    ResolvedWlan, RoleConfig, WlanSecurity,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -20,6 +20,7 @@ const WPA_STA_IFACE: &str = "vwiresta0";
 const WPA_STA_CTRL_DIR: &str = "/var/run/wpa_supplicant/wpa_supplicant-vwiresta0";
 const WPA_STA_CONF: &str = "/var/run/libreufi-uplink.conf";
 const VWIRE_AP_IFACE: &str = "vwireap0";
+const VWIRE_6G_AP_IFACE: &str = "vwire6ap0";
 
 /// Returns true on QCA QSDK platforms (e.g. IPQ5332 + QCN9224) that use
 /// `cfg80211tool` + `wlanconfig` instead of OpenWrt UCI `/sbin/wifi`.
@@ -180,6 +181,24 @@ fn encode_hex_ascii(s: &str) -> String {
     hex::encode(s.as_bytes())
 }
 
+fn effective_qsdk_dtim(w: &ResolvedWlan) -> u8 {
+    w.dtim_period
+        .filter(|&d| d >= 1)
+        .unwrap_or(if matches!(w.band, Band::Band5g | Band::Band6g) {
+            3
+        } else {
+            2
+        })
+}
+
+fn derive_mld_mac(cfg: &DeviceConfig, mld_id: u8) -> String {
+    let base = cfg.mac.as_deref().unwrap_or(&cfg.device_name);
+    let digest = Sha256::digest(format!("libreufi-mld:{base}:{mld_id}").as_bytes());
+    let mut b = [digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]];
+    b[0] = (b[0] & 0xfe) | 0x02;
+    format_mac(&b)
+}
+
 pub fn render_qsdk_wpa_supplicant_conf(mesh: &MeshConfig) -> String {
     let psk = mesh.passphrase.replace('"', "\\\"");
     let ssid = mesh.ssid.replace('"', "\\\"");
@@ -213,6 +232,18 @@ pub fn render_qsdk_hostapd_vap_conf(
     channel: u16,
     width_mhz: u16,
     own_ip: Option<&str>,
+) -> String {
+    render_qsdk_hostapd_vap_conf_ext(cfg, vap, w, channel, width_mhz, own_ip, 0xffff)
+}
+
+pub fn render_qsdk_hostapd_vap_conf_ext(
+    cfg: &DeviceConfig,
+    vap: &str,
+    w: &ResolvedWlan,
+    channel: u16,
+    width_mhz: u16,
+    own_ip: Option<&str>,
+    punct_bitmap: u16,
 ) -> String {
     let mut lines = Vec::new();
     lines.push(format!("interface={vap}"));
@@ -384,6 +415,14 @@ pub fn render_qsdk_hostapd_vap_conf(
     if w.bss_transition_80211v {
         lines.push("bss_transition=1".to_string());
     }
+    lines.push(format!("dtim_period={}", effective_qsdk_dtim(w)));
+    if w.multicast_to_unicast {
+        lines.push("multicast_to_unicast=1".to_string());
+    }
+    if let Some(mld_id) = w.mld_id {
+        lines.push("mld_ap=1".to_string());
+        lines.push(format!("mld_addr={}", derive_mld_mac(cfg, mld_id)));
+    }
     if w.isolate_clients {
         lines.push("ap_isolate=1".to_string());
     }
@@ -403,6 +442,8 @@ pub fn render_qsdk_hostapd_vap_conf(
         } else {
             "[LDPC][SMPS-DYNAMIC][TX-STBC][RX-STBC-1][MAX-AMSDU-7935][DSSS_CCK-40][HT20][SHORT-GI-20]"
         };
+        lines.push("basic_rates=60 120 240".to_string());
+        lines.push("supported_rates=60 90 120 180 240 360 480 540".to_string());
         lines.push(format!("ht_capab={ht}"));
         lines.push("vht_capab=[MAX-MPDU-11454][RXLDPC][TX-STBC-2BY1][RX-STBC1][SU-BEAMFORMER][SOUNDING-DIMENSION-2][SU-BEAMFORMEE][BF-ANTENNA-4][MAX-A-MPDU-LEN-EXP7][MU-BEAMFORMER][RX-ANTENNA-PATTERN][TX-ANTENNA-PATTERN]".to_string());
     } else {
@@ -411,13 +452,13 @@ pub fn render_qsdk_hostapd_vap_conf(
             lines.push(format!("op_class={op_class}"));
             lines.push(format!("eht_oper_chwidth={cw}"));
             lines.push(format!("eht_oper_centr_freq_seg0_idx={seg0}"));
-            lines.push("punct_bitmap=0xffff".to_string());
+            lines.push(format!("punct_bitmap=0x{punct_bitmap:04x}"));
             lines.push("ht_capab=[LDPC][SMPS-DYNAMIC][TX-STBC][RX-STBC-1][MAX-AMSDU-7935][DSSS_CCK-40]".to_string());
         } else {
             let (cw, seg0, ht_extra) = fiveg_eht_params(channel, width_mhz);
             lines.push(format!("eht_oper_chwidth={cw}"));
             lines.push(format!("eht_oper_centr_freq_seg0_idx={seg0}"));
-            lines.push("punct_bitmap=0xffff".to_string());
+            lines.push(format!("punct_bitmap=0x{punct_bitmap:04x}"));
             lines.push(format!(
                 "ht_capab=[LDPC][SMPS-DYNAMIC][TX-STBC][RX-STBC-1][MAX-AMSDU-7935][DSSS_CCK-40]{ht_extra}"
             ));
@@ -494,6 +535,73 @@ pub fn render_qsdk_vwire_ap_conf(
     lines.join("\n") + "\n"
 }
 
+pub fn render_qsdk_vwire_6g_ap_conf(
+    cfg: &DeviceConfig,
+    mesh: &MeshConfig,
+    channel: u16,
+    width_mhz: u16,
+    own_ip: Option<&str>,
+    punct_bitmap: u16,
+) -> String {
+    let ft_key = derive_vwire_ft_key_hex(&mesh.passphrase);
+    let (op_class, cw, seg0) = sixg_op_params(channel, width_mhz);
+    let mut lines = vec![
+        format!("interface={VWIRE_6G_AP_IFACE}"),
+        format!("ctrl_interface={HOSTAPD_CTRL_DIR}"),
+        "hw_mode=a".to_string(),
+        "driver=nl80211".to_string(),
+        format!("nas_identifier={}-vwire6", cfg.device_name),
+        "mobility_domain=ad22".to_string(),
+        "ft_over_ds=0".to_string(),
+        "pmk_r1_push=1".to_string(),
+        "reassociation_deadline=3000".to_string(),
+        "rkh_pos_timeout=86400".to_string(),
+        "ft_r0_key_lifetime=0".to_string(),
+        "ft_r0r1_cache_size=1024".to_string(),
+        format!("r0kh=ff:ff:ff:ff:ff:ff * {ft_key}"),
+        format!("r1kh=00:00:00:00:00:00 00:00:00:00:00:00 {ft_key}"),
+        format!("ssid={}", mesh.ssid),
+        "beacon_prot=0".to_string(),
+        format!("sae_password={}", mesh.passphrase),
+        "bridge=br0".to_string(),
+        "wpa=2".to_string(),
+        "eapol_version=2".to_string(),
+        "wpa_pairwise=CCMP".to_string(),
+        "ignore_broadcast_ssid=1".to_string(),
+        "wpa_key_mgmt=SAE FT-SAE".to_string(),
+        "ieee80211w=2".to_string(),
+        "group_mgmt_cipher=AES-128-CMAC".to_string(),
+        "sae_pwe=1".to_string(),
+        "sae_anti_clogging_threshold=5".to_string(),
+        "sae_anti_clogging_grace_period=30".to_string(),
+        "sae_sync=5".to_string(),
+        "bss_transition=1".to_string(),
+        "logger_syslog=-1".to_string(),
+        "logger_syslog_level=2".to_string(),
+        "wlan_id=ad22".to_string(),
+        "wds_sta=1".to_string(),
+        "ubnt_vwire=1".to_string(),
+        "wds_bridge=br0".to_string(),
+        format!("op_class={op_class}"),
+        format!("eht_oper_chwidth={cw}"),
+        format!("eht_oper_centr_freq_seg0_idx={seg0}"),
+        format!("punct_bitmap=0x{punct_bitmap:04x}"),
+        "ht_capab=[LDPC][SMPS-DYNAMIC][TX-STBC][RX-STBC-1][MAX-AMSDU-7935][DSSS_CCK-40]".to_string(),
+        "vht_capab=[MAX-MPDU-11454][VHT160][RXLDPC][SHORT-GI-80][SHORT-GI-160][TX-STBC-2BY1][RX-STBC1][SU-BEAMFORMER][SOUNDING-DIMENSION-2][SU-BEAMFORMEE][MAX-A-MPDU-LEN-EXP7][MU-BEAMFORMER][RX-ANTENNA-PATTERN][TX-ANTENNA-PATTERN]".to_string(),
+        "ieee80211n=1".to_string(),
+        "ieee80211ac=1".to_string(),
+        "ieee80211ax=1".to_string(),
+        "ieee80211be=1".to_string(),
+        format!("channel={channel}"),
+    ];
+    if let Some(ip) = own_ip {
+        if !ip.is_empty() && ip != "0.0.0.0" {
+            lines.push(format!("own_ip_addr={ip}"));
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
 fn run_cmd(prog: &str, args: &[&str]) -> bool {
     match Command::new(prog).args(args).output() {
         Ok(out) => {
@@ -549,6 +657,7 @@ fn list_existing_qsdk_vaps() -> Vec<String> {
             || name.starts_with("wifi1ap")
             || name.starts_with("wifi2ap")
             || name.starts_with("vwireap")
+            || name.starts_with("vwire6ap")
             || name.starts_with("vwiresta")
         {
             out.push(name);
@@ -575,7 +684,6 @@ fn ensure_bridge_and_daemons(cfg: &DeviceConfig) {
     if !Path::new("/sys/class/net/br0").exists() {
         run_cmd_quiet("brctl", &["addbr", "br0"]);
         let _ = fs::write("/sys/class/net/br0/bridge/hash_max", "2048");
-        let _ = fs::write("/sys/class/net/br0/bridge/multicast_snooping", "0");
         if let Some(m) = detect_linux_hardware_mac(Path::new("/")) {
             let mac = format_mac(&m);
             run_cmd_quiet("ip", &["link", "set", "dev", "br0", "address", &mac]);
@@ -583,6 +691,9 @@ fn ensure_bridge_and_daemons(cfg: &DeviceConfig) {
         run_cmd_quiet("brctl", &["setfd", "br0", "1"]);
         run_cmd_quiet("brctl", &["stp", "br0", "off"]);
         let _ = fs::write("/proc/sys/net/ipv4/conf/br0/arp_accept", "1");
+    }
+    if Path::new("/sys/class/net/br0/bridge/multicast_snooping").exists() {
+        let _ = fs::write("/sys/class/net/br0/bridge/multicast_snooping", "1");
     }
     if Path::new("/proc/sys/ppe/bridge_mgr/fdb_disabled").exists() {
         let _ = fs::write("/proc/sys/ppe/bridge_mgr/fdb_disabled", "0\n");
@@ -596,6 +707,9 @@ fn ensure_bridge_and_daemons(cfg: &DeviceConfig) {
     }
     if Path::new("/sys/class/net/br0/brif/eth0/uplink_priority").exists() {
         let _ = fs::write("/sys/class/net/br0/brif/eth0/uplink_priority", "0");
+    }
+    if Path::new("/sys/class/net/br0/brif/eth0/multicast_router").exists() {
+        let _ = fs::write("/sys/class/net/br0/brif/eth0/multicast_router", "2");
     }
     run_cmd("ip", &["link", "set", "br0", "allmulticast", "on", "up"]);
 
@@ -692,7 +806,13 @@ fn run_cfg80211tool(args: &[&str]) -> bool {
     run_cmd("/bin/sh", &full)
 }
 
-fn init_qsdk_radio(radio_dev: &str, band: Band, country_id: &str) {
+fn init_qsdk_radio(
+    radio_dev: &str,
+    band: Band,
+    country_id: &str,
+    bss_color: u8,
+    mbssid_ema: Option<bool>,
+) {
     if !Path::new("/sys/class/net").join(radio_dev).exists() {
         return;
     }
@@ -704,8 +824,17 @@ fn init_qsdk_radio(radio_dev: &str, band: Band, country_id: &str) {
     run_cfg80211tool(&[radio_dev, "ani_enable", "1"]);
     run_cfg80211tool(&[radio_dev, "enable_ol_stats", "1"]);
     run_cfg80211tool(&[radio_dev, "set_bcnburst", "1"]);
+    run_cfg80211tool(&[radio_dev, "he_bsscolor", &bss_color.to_string()]);
+    if band == Band::Band5g {
+        run_cfg80211tool(&[radio_dev, "dfs_puncture_en", "1"]);
+    }
     if band == Band::Band6g {
-        run_cfg80211tool(&[radio_dev, "mbss_auto", "0"]);
+        if mbssid_ema == Some(true) {
+            run_cfg80211tool(&[radio_dev, "mbss_auto", "1"]);
+            run_cfg80211tool(&[radio_dev, "enable_ema", "1"]);
+        } else {
+            run_cfg80211tool(&[radio_dev, "mbss_auto", "0"]);
+        }
         run_cfg80211tool(&[radio_dev, "acs_6g_only_psc", "1"]);
         run_cfg80211tool(&[radio_dev, "set_incl_5g_rnr", "1"]);
     } else if Path::new("/sys/class/net/wifi2").exists() {
@@ -814,6 +943,11 @@ fn expected_vap_names(
     if let Some(m) = mesh {
         if m.enabled && m.serve_downlink && !m.ssid.is_empty() && !m.passphrase.is_empty() {
             names.push(VWIRE_AP_IFACE.to_string());
+            if (m.band == Band::Band6g || m.dual_band_downlink)
+                && Path::new("/sys/class/net/wifi2").exists()
+            {
+                names.push(VWIRE_6G_AP_IFACE.to_string());
+            }
         }
     }
     names
@@ -906,6 +1040,9 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
     let country_id = country_to_qsdk_id(&cfg.country).to_string();
     let mut band_channel: BTreeMap<Band, u16> = BTreeMap::new();
     let mut band_width: BTreeMap<Band, u16> = BTreeMap::new();
+    let mut band_bss_color: BTreeMap<Band, u8> = BTreeMap::new();
+    let mut band_punct: BTreeMap<Band, u16> = BTreeMap::new();
+    let mut band_mbssid_ema: BTreeMap<Band, Option<bool>> = BTreeMap::new();
     for r in radios {
         let ch = r
             .channel
@@ -914,7 +1051,11 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
             .unwrap_or_else(|| default_channel_for_band(r.band));
         band_channel.insert(r.band, ch);
         band_width.insert(r.band, r.width_mhz);
+        band_bss_color.insert(r.band, derive_bss_color(&cfg.device_name, r.bss_color));
+        band_punct.insert(r.band, r.punct_bitmap.unwrap_or(0xffff));
+        band_mbssid_ema.insert(r.band, r.mbssid_ema);
     }
+    let default_color = derive_bss_color(&cfg.device_name, None);
     for band in [Band::Band2g, Band::Band5g, Band::Band6g] {
         band_channel
             .entry(band)
@@ -924,134 +1065,184 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
             Band::Band5g => 80,
             Band::Band6g => 160,
         });
-        init_qsdk_radio(wifi_dev_for_band(band), band, &country_id);
+        band_bss_color.entry(band).or_insert(default_color);
+        band_punct.entry(band).or_insert(0xffff);
+        init_qsdk_radio(
+            wifi_dev_for_band(band),
+            band,
+            &country_id,
+            band_bss_color[&band],
+            band_mbssid_ema.get(&band).copied().flatten(),
+        );
     }
 
     let mut active_vaps: Vec<String> = Vec::new();
     let mut associated_5g_channel: Option<u16> = None;
+    let mut associated_6g_channel: Option<u16> = None;
 
-    // 1. Bring up 5 GHz 4addr WDS uplink STA first on wireless-only / failover APs so
-    //    we learn the parent's channel before starting local 5 GHz AP VAPs.
+    // 1. Bring up 4addr WDS uplink STA first on wireless-only / failover APs.
+    //    When mesh.band is 6 GHz, attempt 6 GHz first for 15s and fall back automatically to 5 GHz.
     if let Some(m) = mesh {
         if want_mesh_sta && m.enabled && !m.ssid.is_empty() && !m.passphrase.is_empty() {
-            let mode_5g = qsdk_mode(Band::Band5g, band_width[&Band::Band5g]);
-            create_qsdk_vap("wifi1", WPA_STA_IFACE, "sta", "managed")?;
-            run_cfg80211tool(&[WPA_STA_IFACE, "sm_gap_ps", "0"]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "ant_ps_on", "0"]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "mode", mode_5g]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "no_wradar", "0"]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "meshv3", "1"]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "idhcp", "1"]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "authmode", "1"]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "vport", "1"]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "athnewind", "1"]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "ft", "1"]);
-            run_cfg80211tool(&[WPA_STA_IFACE, "wds", "1"]);
-            run_cmd_quiet("iw", &[WPA_STA_IFACE, "set", "4addr", "on"]);
-            let _ = fs::write(
-                format!("/proc/sys/net/ipv6/conf/{WPA_STA_IFACE}/disable_ipv6"),
-                "1",
-            );
-            run_cmd_quiet("ip", &["link", "set", "wifi1", "up"]);
-            run_cmd_quiet("brctl", &["addif", "br0", WPA_STA_IFACE]);
-            let _ = fs::write(
-                format!("/sys/class/net/br0/brif/{WPA_STA_IFACE}/uplink"),
-                "1",
-            );
-            let _ = fs::write(
-                format!("/sys/class/net/br0/brif/{WPA_STA_IFACE}/uplink_priority"),
-                "1",
-            );
+            let candidates: Vec<(Band, &str, usize)> =
+                if m.band == Band::Band6g && Path::new("/sys/class/net/wifi2").exists() {
+                    vec![(Band::Band6g, "wifi2", 30), (Band::Band5g, "wifi1", 40)]
+                } else {
+                    vec![(Band::Band5g, "wifi1", 40)]
+                };
+            for (cand_idx, (try_band, try_dev, max_polls)) in candidates.iter().enumerate() {
+                let try_mode = qsdk_mode(*try_band, band_width[try_band]);
+                create_qsdk_vap(try_dev, WPA_STA_IFACE, "sta", "managed")?;
+                run_cfg80211tool(&[WPA_STA_IFACE, "sm_gap_ps", "0"]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "ant_ps_on", "0"]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "mode", try_mode]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "no_wradar", "0"]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "meshv3", "1"]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "idhcp", "1"]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "authmode", "1"]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "vport", "1"]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "athnewind", "1"]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "ft", "1"]);
+                run_cfg80211tool(&[WPA_STA_IFACE, "wds", "1"]);
+                run_cmd_quiet("iw", &[WPA_STA_IFACE, "set", "4addr", "on"]);
+                let _ = fs::write(
+                    format!("/proc/sys/net/ipv6/conf/{WPA_STA_IFACE}/disable_ipv6"),
+                    "1",
+                );
+                run_cmd_quiet("ip", &["link", "set", try_dev, "up"]);
+                run_cmd_quiet("brctl", &["addif", "br0", WPA_STA_IFACE]);
+                let _ = fs::write(
+                    format!("/sys/class/net/br0/brif/{WPA_STA_IFACE}/uplink"),
+                    "1",
+                );
+                let _ = fs::write(
+                    format!("/sys/class/net/br0/brif/{WPA_STA_IFACE}/uplink_priority"),
+                    "1",
+                );
+                let _ = fs::write(
+                    format!("/sys/class/net/br0/brif/{WPA_STA_IFACE}/multicast_router"),
+                    "2",
+                );
 
-            let _ = fs::create_dir_all(WPA_STA_CTRL_DIR);
-            write_mode_600(WPA_STA_CONF, &render_qsdk_wpa_supplicant_conf(m))?;
-            run_cmd_quiet(
-                "wpa_cli",
-                &[
-                    "-g",
-                    WPA_GLOBAL_SOCK,
-                    "interface_add",
-                    WPA_STA_IFACE,
-                    WPA_STA_CONF,
-                    "nl80211",
-                    WPA_STA_CTRL_DIR,
-                    "",
-                    "br0",
-                ],
-            );
-            run_cmd(
-                "ip",
-                &[
-                    "link",
-                    "set",
-                    WPA_STA_IFACE,
-                    "promisc",
-                    "on",
-                    "allmulticast",
-                    "on",
-                    "up",
-                ],
-            );
+                let _ = fs::create_dir_all(WPA_STA_CTRL_DIR);
+                write_mode_600(WPA_STA_CONF, &render_qsdk_wpa_supplicant_conf(m))?;
+                run_cmd_quiet(
+                    "wpa_cli",
+                    &[
+                        "-g",
+                        WPA_GLOBAL_SOCK,
+                        "interface_add",
+                        WPA_STA_IFACE,
+                        WPA_STA_CONF,
+                        "nl80211",
+                        WPA_STA_CTRL_DIR,
+                        "",
+                        "br0",
+                    ],
+                );
+                run_cmd(
+                    "ip",
+                    &[
+                        "link",
+                        "set",
+                        WPA_STA_IFACE,
+                        "promisc",
+                        "on",
+                        "allmulticast",
+                        "on",
+                        "up",
+                    ],
+                );
 
-            for _ in 0..40 {
-                let mut connected = false;
-                if let Ok(out) = Command::new("iw")
-                    .args(["dev", WPA_STA_IFACE, "link"])
-                    .output()
-                {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    if text.contains("Connected to ") {
-                        connected = true;
-                        for line in text.lines() {
-                            if let Some(f_s) = line.trim().strip_prefix("freq:") {
-                                if let Some(tok) = f_s.split_whitespace().next() {
-                                    if let Ok(freq) = tok.parse::<f32>() {
-                                        associated_5g_channel =
-                                            freq_mhz_to_channel(freq.round() as u32);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !connected {
-                    for ctrl_dir in [WPA_STA_CTRL_DIR, "/var/run/wpa_supplicant"] {
-                        if let Ok(out) = Command::new("wpa_cli")
-                            .args(["-p", ctrl_dir, "-i", WPA_STA_IFACE, "status"])
-                            .output()
-                        {
-                            let text = String::from_utf8_lossy(&out.stdout);
-                            if text.contains("wpa_state=COMPLETED") {
-                                connected = true;
-                                for line in text.lines() {
-                                    if let Some(f_s) = line.strip_prefix("freq=") {
-                                        if let Ok(freq) = f_s.trim().parse::<u32>() {
-                                            associated_5g_channel = freq_mhz_to_channel(freq);
+                let mut connected_ch: Option<u16> = None;
+                for _ in 0..*max_polls {
+                    let mut connected = false;
+                    if let Ok(out) = Command::new("iw")
+                        .args(["dev", WPA_STA_IFACE, "link"])
+                        .output()
+                    {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        if text.contains("Connected to ") {
+                            connected = true;
+                            for line in text.lines() {
+                                if let Some(f_s) = line.trim().strip_prefix("freq:") {
+                                    if let Some(tok) = f_s.split_whitespace().next() {
+                                        if let Ok(freq) = tok.parse::<f32>() {
+                                            connected_ch = freq_mhz_to_channel(freq.round() as u32);
                                         }
                                     }
                                 }
-                                break;
                             }
                         }
                     }
+                    if !connected {
+                        for ctrl_dir in [WPA_STA_CTRL_DIR, "/var/run/wpa_supplicant"] {
+                            if let Ok(out) = Command::new("wpa_cli")
+                                .args(["-p", ctrl_dir, "-i", WPA_STA_IFACE, "status"])
+                                .output()
+                            {
+                                let text = String::from_utf8_lossy(&out.stdout);
+                                if text.contains("wpa_state=COMPLETED") {
+                                    connected = true;
+                                    for line in text.lines() {
+                                        if let Some(f_s) = line.strip_prefix("freq=") {
+                                            if let Ok(freq) = f_s.trim().parse::<u32>() {
+                                                connected_ch = freq_mhz_to_channel(freq);
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if connected {
+                        if *try_band == Band::Band6g {
+                            associated_6g_channel = connected_ch;
+                        } else {
+                            associated_5g_channel = connected_ch;
+                        }
+                        info!(
+                            iface = WPA_STA_IFACE,
+                            band = %try_band,
+                            channel = ?connected_ch,
+                            "QSDK mesh uplink associated"
+                        );
+                        let _ = Command::new("killall").args(["-USR1", "udhcpc"]).status();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(500));
                 }
-                if connected {
-                    info!(
-                        iface = WPA_STA_IFACE,
-                        channel = ?associated_5g_channel,
-                        "QSDK mesh uplink associated"
-                    );
-                    let _ = Command::new("killall").args(["-USR1", "udhcpc"]).status();
+
+                if associated_6g_channel.is_some()
+                    || associated_5g_channel.is_some()
+                    || cand_idx + 1 == candidates.len()
+                {
+                    active_vaps.push(WPA_STA_IFACE.to_string());
                     break;
                 }
-                thread::sleep(Duration::from_millis(500));
+                warn!(
+                    band = %try_band,
+                    "QSDK mesh uplink did not associate in time; falling back to 5 GHz"
+                );
+                run_cmd_quiet(
+                    "wpa_cli",
+                    &["-g", WPA_GLOBAL_SOCK, "interface_remove", WPA_STA_IFACE],
+                );
+                run_cmd_quiet("ip", &["link", "set", WPA_STA_IFACE, "down"]);
+                run_cmd_quiet("brctl", &["delif", "br0", WPA_STA_IFACE]);
+                if !run_cmd("wlanconfig", &[WPA_STA_IFACE, "destroy"]) {
+                    run_cmd_quiet("iw", &["dev", WPA_STA_IFACE, "del"]);
+                }
             }
-            active_vaps.push(WPA_STA_IFACE.to_string());
         }
     }
 
     if let Some(ch) = associated_5g_channel {
         band_channel.insert(Band::Band5g, ch);
+    }
+    if let Some(ch) = associated_6g_channel {
+        band_channel.insert(Band::Band6g, ch);
     }
 
     let (own_ip, _) = read_primary_ipv4();
@@ -1094,6 +1285,11 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
         run_cfg80211tool(&[&vap, "wnm", if w.bss_transition_80211v { "1" } else { "0" }]);
         run_cfg80211tool(&[&vap, "rrm", if w.rrm_80211k { "1" } else { "0" }]);
         run_cfg80211tool(&[&vap, "mcastenhance", if w.multicast_to_unicast { "2" } else { "0" }]);
+        let dtim = effective_qsdk_dtim(w);
+        run_cfg80211tool(&[&vap, "dtim_period", &dtim.to_string()]);
+        if w.band == Band::Band2g {
+            run_cfg80211tool(&[&vap, "pureg", "1"]);
+        }
         run_cmd_quiet("ip", &["link", "set", radio_dev, "up"]);
         if w.vlan == cfg.mgmt_vlan || w.vlan <= 1 {
             run_cmd_quiet("brctl", &["addif", "br0", &vap]);
@@ -1104,13 +1300,35 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
         }
 
         let conf_path = format!("/etc/hostapd/{vap}.cfg");
-        let conf_body = render_qsdk_hostapd_vap_conf(cfg, &vap, w, ch, width, own_ip_opt);
+        let conf_body = render_qsdk_hostapd_vap_conf_ext(
+            cfg,
+            &vap,
+            w,
+            ch,
+            width,
+            own_ip_opt,
+            band_punct[&w.band],
+        );
         write_mode_600(&conf_path, &conf_body)?;
         run_cmd(
             "ip",
             &["link", "set", &vap, "promisc", "on", "allmulticast", "on", "up"],
         );
         attach_hostapd_bss(&vap, &conf_path)?;
+        let brif_dir = format!("/sys/class/net/br0/brif/{vap}");
+        if Path::new(&brif_dir).exists() {
+            let _ = fs::write(format!("{brif_dir}/multicast_router"), "1");
+            let _ = fs::write(
+                format!("{brif_dir}/multicast_to_unicast"),
+                if w.multicast_to_unicast { "1" } else { "0" },
+            );
+            if w.isolate_clients {
+                let _ = fs::write(format!("{brif_dir}/hairpin_mode"), "0");
+                let _ = fs::write(format!("{brif_dir}/isolated"), "1");
+            } else if w.multicast_to_unicast {
+                let _ = fs::write(format!("{brif_dir}/hairpin_mode"), "1");
+            }
+        }
         active_vaps.push(vap);
     }
 
@@ -1159,6 +1377,56 @@ pub fn apply_qsdk_ap(cfg: &DeviceConfig, want_mesh_sta: bool) -> Result<(), Stri
             );
             attach_hostapd_bss(VWIRE_AP_IFACE, &conf_path)?;
             active_vaps.push(VWIRE_AP_IFACE.to_string());
+
+            if (m.band == Band::Band6g || m.dual_band_downlink)
+                && Path::new("/sys/class/net/wifi2").exists()
+            {
+                let ch_6g = band_channel[&Band::Band6g];
+                let width_6g = band_width[&Band::Band6g];
+                let mode_6g = qsdk_mode(Band::Band6g, width_6g);
+                create_qsdk_vap("wifi2", VWIRE_6G_AP_IFACE, "ubnt", "__ap")?;
+                run_cfg80211tool(&[VWIRE_6G_AP_IFACE, "ant_ps_on", "0"]);
+                run_cfg80211tool(&[VWIRE_6G_AP_IFACE, "mode", mode_6g]);
+                run_cfg80211tool(&[VWIRE_6G_AP_IFACE, "meshv3", "1"]);
+                run_cfg80211tool(&[VWIRE_6G_AP_IFACE, "idhcp", "1"]);
+                run_cfg80211tool(&[VWIRE_6G_AP_IFACE, "authmode", "1"]);
+                run_cfg80211tool(&[VWIRE_6G_AP_IFACE, "en_6g_sec_comp", "0"]);
+                run_cfg80211tool(&[VWIRE_6G_AP_IFACE, "hide_ssid", "1"]);
+                run_cfg80211tool(&[VWIRE_6G_AP_IFACE, "vwire", "1"]);
+                run_cfg80211tool(&[VWIRE_6G_AP_IFACE, "wds", "1"]);
+                run_cmd_quiet("iw", &[VWIRE_6G_AP_IFACE, "set", "4addr", "on"]);
+                let _ = fs::write(
+                    format!("/proc/sys/net/ipv6/conf/{VWIRE_6G_AP_IFACE}/disable_ipv6"),
+                    "1",
+                );
+                run_cmd_quiet("ip", &["link", "set", "wifi2", "up"]);
+                run_cmd_quiet("brctl", &["addif", "br0", VWIRE_6G_AP_IFACE]);
+                let conf6_path = format!("/etc/hostapd/{VWIRE_6G_AP_IFACE}.cfg");
+                let conf6_body = render_qsdk_vwire_6g_ap_conf(
+                    cfg,
+                    m,
+                    ch_6g,
+                    width_6g,
+                    own_ip_opt,
+                    band_punct[&Band::Band6g],
+                );
+                write_mode_600(&conf6_path, &conf6_body)?;
+                run_cmd(
+                    "ip",
+                    &[
+                        "link",
+                        "set",
+                        VWIRE_6G_AP_IFACE,
+                        "promisc",
+                        "on",
+                        "allmulticast",
+                        "on",
+                        "up",
+                    ],
+                );
+                attach_hostapd_bss(VWIRE_6G_AP_IFACE, &conf6_path)?;
+                active_vaps.push(VWIRE_6G_AP_IFACE.to_string());
+            }
         }
     }
 
@@ -1253,15 +1521,39 @@ mod tests {
             wds: false,
             mobility_domain_override: None,
             ft_wildcard_key_hex: Some("00112233445566778899aabbccddeeff".into()),
+            dtim_period: None,
+            mld_id: Some(1),
         };
-        let conf = render_qsdk_hostapd_vap_conf(&cfg, "wifi2ap0", &w6, 5, 160, Some("192.0.2.10"));
+        let conf = render_qsdk_hostapd_vap_conf_ext(
+            &cfg,
+            "wifi2ap0",
+            &w6,
+            5,
+            160,
+            Some("192.0.2.10"),
+            0xffef,
+        );
         assert!(conf.contains("op_class=134\n"));
         assert!(conf.contains("eht_oper_chwidth=2\n"));
         assert!(conf.contains("eht_oper_centr_freq_seg0_idx=15\n"));
+        assert!(conf.contains("punct_bitmap=0xffef\n"));
+        assert!(conf.contains("dtim_period=3\n"));
+        assert!(conf.contains("multicast_to_unicast=1\n"));
+        assert!(conf.contains("mld_ap=1\n"));
+        assert!(conf.contains("mld_addr="));
         assert!(conf.contains("wpa_key_mgmt=SAE FT-SAE\n"));
         assert!(conf.contains("ieee80211w=2\n"));
         assert!(conf.contains("sae_pwe=1\n"));
         assert!(conf.contains("bridge=br0\n"));
+
+        let mut w2 = w6.clone();
+        w2.band = Band::Band2g;
+        w2.ifname = "wifi0ap0".into();
+        w2.mld_id = None;
+        let conf2 = render_qsdk_hostapd_vap_conf(&cfg, "wifi0ap0", &w2, 1, 20, Some("192.0.2.10"));
+        assert!(conf2.contains("dtim_period=2\n"));
+        assert!(conf2.contains("basic_rates=60 120 240\n"));
+        assert!(conf2.contains("supported_rates=60 90 120 180 240 360 480 540\n"));
 
         let mut w6_mixed = w6.clone();
         w6_mixed.security = WlanSecurity::Wpa2Wpa3Mixed;
@@ -1301,6 +1593,7 @@ mod tests {
             serve_downlink: true,
             allow_uplink: true,
             preferred_uplinks: vec![],
+            dual_band_downlink: true,
         };
         let wpa = render_qsdk_wpa_supplicant_conf(&mesh);
         assert!(wpa.contains("key_mgmt=SAE FT-SAE WPA-PSK FT-PSK\n"));
@@ -1313,6 +1606,13 @@ mod tests {
         assert!(vap.contains("eht_oper_chwidth=1\n"));
         assert!(vap.contains("eht_oper_centr_freq_seg0_idx=42\n"));
         assert!(vap.contains("[DSSS_CCK-40][HT40+][SHORT-GI-40]\n"));
+        let vap6 = render_qsdk_vwire_6g_ap_conf(&cfg, &mesh, 37, 160, Some("192.0.2.10"), 0xffff);
+        assert!(vap6.contains("interface=vwire6ap0\n"));
+        assert!(vap6.contains("op_class=134\n"));
+        assert!(vap6.contains("wpa_key_mgmt=SAE FT-SAE\n"));
+        assert!(vap6.contains("ieee80211w=2\n"));
+        assert!(vap6.contains("sae_pwe=1\n"));
+        assert!(vap6.contains("punct_bitmap=0xffff\n"));
     }
 
     #[test]

@@ -214,7 +214,7 @@ async fn detect_local_ip() -> Option<String> {
     None
 }
 
-async fn resolve_client_mac(
+pub(crate) async fn resolve_client_mac(
     client_mac: Option<&str>,
     client_ip: Option<&str>,
     arp_ssh: Option<&str>,
@@ -304,7 +304,7 @@ fn not_found_report(phase: &str, display_mac: &str) -> ClientLocationReport {
     }
 }
 
-async fn locate_client_by_mac(
+pub(crate) async fn locate_client_by_mac(
     phase: &str,
     mac: &str,
     show_mac: bool,

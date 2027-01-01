@@ -179,6 +179,71 @@ fn tool_definitions() -> Value {
                     "ssh_port": { "type": "integer", "default": 22 }
                 }
             }
+        },
+        {
+            "name": "sync_roaming_neighbors",
+            "description": "Collect live 802.11k neighbor reports across all APs and push deterministic peer tables without off-channel scans.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_path": { "type": "string" },
+                    "hosts": { "type": "array", "items": { "type": "string" } },
+                    "include_entries": { "type": "boolean", "default": false },
+                    "ssh_user": { "type": "string", "default": "root" },
+                    "ssh_port": { "type": "integer", "default": 22 }
+                }
+            }
+        },
+        {
+            "name": "audit_fleet_roaming",
+            "description": "Run Phase 1 roaming control-plane audit across the fleet (NTP skew, 6 GHz RNR, multicast-to-unicast, BSS colors, 11k neighbors, FT errors).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_path": { "type": "string" },
+                    "hosts": { "type": "array", "items": { "type": "string" } },
+                    "ssh_user": { "type": "string", "default": "root" },
+                    "ssh_port": { "type": "integer", "default": 22 }
+                }
+            }
+        },
+        {
+            "name": "steer_wireless_client",
+            "description": "Send a soft 802.11v BSS Transition Management Request (disassoc_imminent=0) to steer a client to a target AP or band.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_path": { "type": "string" },
+                    "hosts": { "type": "array", "items": { "type": "string" } },
+                    "client_mac": { "type": "string" },
+                    "client_ip": { "type": "string" },
+                    "arp_ssh": { "type": "string" },
+                    "target_host": { "type": "string" },
+                    "target_band": { "type": "string" },
+                    "ssh_user": { "type": "string", "default": "root" },
+                    "ssh_port": { "type": "integer", "default": 22 }
+                }
+            }
+        },
+        {
+            "name": "run_roam_benchmark",
+            "description": "Execute Phase 2 zero-walk roam blackout benchmark using 20 ms ping plus soft 802.11v steering.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_path": { "type": "string" },
+                    "hosts": { "type": "array", "items": { "type": "string" } },
+                    "client_mac": { "type": "string" },
+                    "client_ip": { "type": "string" },
+                    "arp_ssh": { "type": "string" },
+                    "target_host": { "type": "string" },
+                    "target_band": { "type": "string", "default": "6g" },
+                    "ping_target": { "type": "string" },
+                    "timeout_secs": { "type": "integer", "default": 8 },
+                    "ssh_user": { "type": "string", "default": "root" },
+                    "ssh_port": { "type": "integer", "default": 22 }
+                }
+            }
         }
     ])
 }
@@ -515,6 +580,81 @@ async fn run_tool(name: &str, args: &Value, default_site: Option<&PathBuf>) -> R
                 args.get("lan_megabytes").and_then(|v| v.as_u64()).unwrap_or(200),
                 args.get("ping_target").and_then(|v| v.as_str()),
                 inet,
+            )
+            .await?;
+            Ok(serde_json::to_value(rep)?)
+        }
+        "sync_roaming_neighbors" => {
+            let hosts: Vec<String> = if let Some(arr) = args.get("hosts").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+            } else {
+                let p = resolve_path()?;
+                crate::resolve_host_list(Some(&p), None)?
+            };
+            let ssh_user = args.get("ssh_user").and_then(|v| v.as_str()).unwrap_or("root");
+            let ssh_port = args.get("ssh_port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
+            let include_entries = args.get("include_entries").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rep = crate::roam_ops::roam_sync(&hosts, ssh_user, ssh_port, &[], include_entries).await?;
+            Ok(serde_json::to_value(rep)?)
+        }
+        "audit_fleet_roaming" => {
+            let hosts: Vec<String> = if let Some(arr) = args.get("hosts").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+            } else {
+                let p = resolve_path()?;
+                crate::resolve_host_list(Some(&p), None)?
+            };
+            let ssh_user = args.get("ssh_user").and_then(|v| v.as_str()).unwrap_or("root");
+            let ssh_port = args.get("ssh_port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
+            let rep = crate::roam_ops::roam_audit(&hosts, ssh_user, ssh_port, &[]).await?;
+            Ok(serde_json::to_value(rep)?)
+        }
+        "steer_wireless_client" => {
+            let hosts: Vec<String> = if let Some(arr) = args.get("hosts").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+            } else {
+                let p = resolve_path()?;
+                crate::resolve_host_list(Some(&p), None)?
+            };
+            let ssh_user = args.get("ssh_user").and_then(|v| v.as_str()).unwrap_or("root");
+            let ssh_port = args.get("ssh_port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
+            let rep = crate::roam_ops::steer_client(
+                &hosts,
+                ssh_user,
+                ssh_port,
+                &[],
+                args.get("client_mac").and_then(|v| v.as_str()),
+                args.get("client_ip").and_then(|v| v.as_str()),
+                args.get("arp_ssh").and_then(|v| v.as_str()),
+                false,
+                args.get("target_host").and_then(|v| v.as_str()),
+                args.get("target_band").and_then(|v| v.as_str()),
+            )
+            .await?;
+            Ok(serde_json::to_value(rep)?)
+        }
+        "run_roam_benchmark" => {
+            let hosts: Vec<String> = if let Some(arr) = args.get("hosts").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+            } else {
+                let p = resolve_path()?;
+                crate::resolve_host_list(Some(&p), None)?
+            };
+            let ssh_user = args.get("ssh_user").and_then(|v| v.as_str()).unwrap_or("root");
+            let ssh_port = args.get("ssh_port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
+            let rep = crate::roam_ops::roam_test(
+                &hosts,
+                ssh_user,
+                ssh_port,
+                &[],
+                args.get("client_mac").and_then(|v| v.as_str()),
+                args.get("client_ip").and_then(|v| v.as_str()),
+                args.get("arp_ssh").and_then(|v| v.as_str()),
+                false,
+                args.get("target_host").and_then(|v| v.as_str()),
+                args.get("target_band").and_then(|v| v.as_str()).unwrap_or("6g"),
+                args.get("ping_target").and_then(|v| v.as_str()),
+                args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(8),
             )
             .await?;
             Ok(serde_json::to_value(rep)?)

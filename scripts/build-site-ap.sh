@@ -15,6 +15,7 @@ Required:
 
 Options:
   --stock-firmware <path> Stock UniFi FIT or UBNT/OPEN container (required for de-unified u7-pro-xg / u7-pro-xgs)
+  --signing-key-dir <dir> Persistent RSA-2048 FIT signing key directory for U7 (default: ./keys/u7-signing)
   --out <path>            Output symlink path (default: ./result-<device>)
   --allow-store-secrets   Allow plaintext Wi-Fi passphrase fields to enter /nix/store
   -h, --help              Show this help message
@@ -25,6 +26,7 @@ MODEL=""
 DEVICE=""
 SITE_FILE=""
 STOCK_FW=""
+SIGNING_KEY_DIR=""
 OUT_LINK=""
 ALLOW_STORE_SECRETS="false"
 
@@ -34,6 +36,7 @@ while [ "$#" -gt 0 ]; do
     --device) DEVICE="${2:-}"; shift 2 ;;
     --site) SITE_FILE="${2:-}"; shift 2 ;;
     --stock-firmware) STOCK_FW="${2:-}"; shift 2 ;;
+    --signing-key-dir) SIGNING_KEY_DIR="${2:-}"; shift 2 ;;
     --out) OUT_LINK="${2:-}"; shift 2 ;;
     --allow-store-secrets) ALLOW_STORE_SECRETS="true"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -78,17 +81,34 @@ case "$MODEL" in
       echo "error: --stock-firmware <path> is required for model '$MODEL'" >&2
       exit 1
     fi
+    if [ -z "$SIGNING_KEY_DIR" ]; then
+      SIGNING_KEY_DIR="$REPO_ROOT/keys/u7-signing"
+    fi
+    mkdir -p "$SIGNING_KEY_DIR"
+    chmod 700 "$SIGNING_KEY_DIR"
+    if [ ! -s "$SIGNING_KEY_DIR/udb_ipq53xx.key" ] || [ ! -s "$SIGNING_KEY_DIR/udb_ipq53xx.crt" ]; then
+      echo "Generating persistent site U7 FIT signing keypair in $SIGNING_KEY_DIR..."
+      openssl genrsa -out "$SIGNING_KEY_DIR/udb_ipq53xx.key" 2048 >/dev/null 2>&1
+      chmod 600 "$SIGNING_KEY_DIR/udb_ipq53xx.key"
+      openssl req -batch -new -x509 -days 3650 \
+        -key "$SIGNING_KEY_DIR/udb_ipq53xx.key" \
+        -out "$SIGNING_KEY_DIR/udb_ipq53xx.crt" \
+        -subj "/CN=libreufi-site-udb-ipq53xx/" >/dev/null 2>&1
+    fi
+    ABS_KEY_DIR="$(cd "$SIGNING_KEY_DIR" && pwd)"
     ABS_STOCK="$(cd "$(dirname "$STOCK_FW")" && pwd)/$(basename "$STOCK_FW")"
     nix build --impure -o "$OUT_LINK" --expr "
       let
         flake = builtins.getFlake \"git+file://${REPO_ROOT}\";
         sitePath = builtins.path { path = ${ABS_SITE}; name = \"libreufi-site.toml\"; };
         stockPath = builtins.path { path = ${ABS_STOCK}; name = \"libreufi-u7-stock.fit\"; };
+        keyPath = builtins.path { path = ${ABS_KEY_DIR}; name = \"libreufi-u7-signing-keys\"; };
       in flake.lib.mkU7DeunifiedFirmware {
         model = \"${MODEL}\";
         deviceName = \"${DEVICE}\";
         siteJson = sitePath;
         stockFirmware = stockPath;
+        signingKeyDir = keyPath;
       }
     "
     ;;

@@ -247,6 +247,12 @@ pub struct WlanDef {
     pub multicast_to_unicast: bool,
     #[serde(default)]
     pub isolate_clients: bool,
+    /// Optional 802.11 DTIM period (1..=255; defaults to 3 on 5/6 GHz, 2 on 2.4 GHz).
+    #[serde(default)]
+    pub dtim_period: Option<u8>,
+    /// Optional Wi-Fi 7 MLD group identifier for Multi-Link Operation across bands.
+    #[serde(default)]
+    pub mld_id: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -358,6 +364,9 @@ pub struct MeshConfig {
     pub allow_uplink: bool,
     #[serde(default)]
     pub preferred_uplinks: Vec<String>,
+    /// Optionally serve a second downlink VAP (6 GHz `vwire6ap0` alongside 5 GHz `vwireap0`).
+    #[serde(default)]
+    pub dual_band_downlink: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
@@ -424,6 +433,22 @@ pub struct RadioConfig {
     /// Optional mac80211 FQ-CoDel memory limit in bytes (524288..=67108864; kernel default 30408704).
     #[serde(default)]
     pub txq_memory_limit_bytes: Option<u32>,
+    /// Optional IEEE 802.11ax/be BSS Color (1..=63). Derived deterministically from device name when omitted.
+    #[serde(default)]
+    pub bss_color: Option<u8>,
+    /// Optional Wi-Fi 7 preamble puncturing bitmap (0xffff disables puncturing).
+    #[serde(default)]
+    pub punct_bitmap: Option<u16>,
+    /// Optional 6 GHz MBSSID / Enhanced Multi-BSSID Advertisement (EMA) toggle.
+    #[serde(default)]
+    pub mbssid_ema: Option<bool>,
+}
+
+/// Derive a deterministic IEEE 802.11ax/be BSS color in `1..=63` from the device name unless overridden.
+pub fn derive_bss_color(device_name: &str, override_color: Option<u8>) -> u8 {
+    override_color
+        .filter(|c| (1..=63).contains(c))
+        .unwrap_or_else(|| ((crc32fast::hash(device_name.as_bytes()) % 63) as u8) + 1)
 }
 
 fn default_width() -> u16 {
@@ -648,6 +673,12 @@ pub struct ResolvedRadio {
     pub txq_limit_pkts: Option<u32>,
     #[serde(default)]
     pub txq_memory_limit_bytes: Option<u32>,
+    #[serde(default)]
+    pub bss_color: Option<u8>,
+    #[serde(default)]
+    pub punct_bitmap: Option<u16>,
+    #[serde(default)]
+    pub mbssid_ema: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -688,6 +719,10 @@ pub struct ResolvedWlan {
     pub mobility_domain_override: Option<String>,
     #[serde(default)]
     pub ft_wildcard_key_hex: Option<String>,
+    #[serde(default)]
+    pub dtim_period: Option<u8>,
+    #[serde(default)]
+    pub mld_id: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -1068,5 +1103,19 @@ passphrase = "password123"
 bands = ["6g"]
 "#;
         assert!(parse_site_str(toml_src, false).is_err());
+    }
+
+    #[test]
+    fn derives_unique_fleet_bss_colors() {
+        let names = ["office", "kitchen", "roof-west", "roof-center", "roof-south", "basement"];
+        let mut seen = std::collections::BTreeSet::new();
+        for n in names {
+            let c = derive_bss_color(n, None);
+            assert!((1..=63).contains(&c), "color {c} out of range for {n}");
+            assert!(seen.insert(c), "duplicate color {c} for {n}");
+        }
+        assert_eq!(derive_bss_color("office", Some(42)), 42);
+        assert_eq!(derive_bss_color("office", Some(0)), derive_bss_color("office", None));
+        assert_eq!(derive_bss_color("office", Some(64)), derive_bss_color("office", None));
     }
 }

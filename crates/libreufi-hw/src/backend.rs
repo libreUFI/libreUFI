@@ -940,7 +940,13 @@ impl ApplyHook for NativeLinuxBackend {
         }
         if let RoleConfig::Ap { radios, .. } = &cfg.role_config {
             for r in radios {
-                if r.rts_threshold.is_some()
+                let default_openwrt_aql = if !is_qsdk {
+                    Some(r.aql_threshold_us.unwrap_or(6000))
+                } else {
+                    r.aql_threshold_us
+                };
+                if !is_qsdk
+                    || r.rts_threshold.is_some()
                     || r.aql_threshold_us.is_some()
                     || r.txq_limit_pkts.is_some()
                     || r.txq_memory_limit_bytes.is_some()
@@ -949,7 +955,7 @@ impl ApplyHook for NativeLinuxBackend {
                         band: r.band.as_str().to_string(),
                         rts_threshold: r.rts_threshold,
                         clear_rts: false,
-                        aql_threshold_us: r.aql_threshold_us,
+                        aql_threshold_us: default_openwrt_aql,
                         txq_limit_pkts: r.txq_limit_pkts,
                         txq_memory_limit_bytes: r.txq_memory_limit_bytes,
                         ani_enable: None,

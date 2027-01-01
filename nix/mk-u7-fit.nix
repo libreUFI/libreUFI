@@ -390,7 +390,7 @@ stdenv.mkDerivation {
       if [ ! -d /sys/class/net/br0 ]; then
         brctl addbr br0
         echo 2048 > /sys/class/net/br0/bridge/hash_max 2>/dev/null || true
-        echo 0 > /sys/class/net/br0/bridge/multicast_snooping 2>/dev/null || true
+        echo 1 > /sys/class/net/br0/bridge/multicast_snooping 2>/dev/null || true
         HWMAC="$(sed -n 's/^eth0\.macaddr=//p' /proc/ubnthal/system.info 2>/dev/null | head -n 1)"
         [ -n "$HWMAC" ] && ip link set dev br0 address "$HWMAC" 2>/dev/null || true
         brctl setfd br0 1
@@ -559,7 +559,10 @@ stdenv.mkDerivation {
           fi
           sleep 5
         done
-        SLOT="$(tr -d ' \r\n' < "$FALLBACK_FILE" 2>/dev/null || true)"
+        SLOT="$(tr -d ' \r\n' < "$STATE_DIR/fallback-slot" 2>/dev/null || true)"
+        if [ "$SLOT" != "0" ] && [ "$SLOT" != "1" ]; then
+          SLOT="$(tr -d ' \r\n' < "$FALLBACK_FILE" 2>/dev/null || true)"
+        fi
         if [ "$SLOT" != "0" ] && [ "$SLOT" != "1" ]; then
           case "$(cat /proc/cmdline 2>/dev/null)" in
             *ubntbootid=1*) SLOT=0 ;;

@@ -1,5 +1,6 @@
 mod mcp;
 mod rf_ops;
+mod roam_ops;
 mod serve;
 
 use anyhow::{bail, Context, Result};
@@ -162,12 +163,139 @@ enum Commands {
         arp_ssh: Option<String>,
         #[arg(long)]
         show_mac: bool,
+        /// Poll continuously every N seconds (for Phase 3 physical walk tests).
+        #[arg(long)]
+        watch: Option<u64>,
+        #[arg(long, default_value_t = 10)]
+        count: u32,
         #[arg(long, default_value_t = 22)]
         ssh_port: u16,
         #[arg(long, default_value = "root")]
         ssh_user: String,
         #[arg(long)]
         ssh_opt: Vec<String>,
+    },
+    /// Discover active VAPs across the fleet and push zero-scan 802.11k neighbor tables.
+    RoamSync {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        hosts: Option<String>,
+        #[arg(long)]
+        include_entries: bool,
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        #[arg(long, default_value = "root")]
+        ssh_user: String,
+        #[arg(long)]
+        ssh_opt: Vec<String>,
+    },
+    /// Run fleet-wide Phase 1 roaming control-plane audit (NTP skew, RNR, M2U, BSS colors, 11k, FT).
+    RoamAudit {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        hosts: Option<String>,
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        #[arg(long, default_value = "root")]
+        ssh_user: String,
+        #[arg(long)]
+        ssh_opt: Vec<String>,
+    },
+    /// Send a soft 802.11v BSS Transition Management Request to steer a client to a target AP/band.
+    SteerClient {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        hosts: Option<String>,
+        #[arg(long)]
+        client_mac: Option<String>,
+        #[arg(long)]
+        client_ip: Option<String>,
+        #[arg(long)]
+        arp_ssh: Option<String>,
+        #[arg(long)]
+        show_mac: bool,
+        #[arg(long)]
+        target_host: Option<String>,
+        #[arg(long)]
+        target_band: Option<String>,
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        #[arg(long, default_value = "root")]
+        ssh_user: String,
+        #[arg(long)]
+        ssh_opt: Vec<String>,
+    },
+    /// Evaluate client RSSI/band and cooperatively steer via 802.11v if a better target VAP exists.
+    RoamOptimize {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        hosts: Option<String>,
+        #[arg(long)]
+        client_mac: Option<String>,
+        #[arg(long)]
+        client_ip: Option<String>,
+        #[arg(long)]
+        arp_ssh: Option<String>,
+        #[arg(long)]
+        show_mac: bool,
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        #[arg(long, default_value = "root")]
+        ssh_user: String,
+        #[arg(long)]
+        ssh_opt: Vec<String>,
+    },
+    /// Phase 2 zero-walk roam blackout benchmark using 20 ms ping + soft 802.11v BTM steering.
+    RoamTest {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        hosts: Option<String>,
+        #[arg(long)]
+        client_mac: Option<String>,
+        #[arg(long)]
+        client_ip: Option<String>,
+        #[arg(long)]
+        arp_ssh: Option<String>,
+        #[arg(long)]
+        show_mac: bool,
+        #[arg(long)]
+        target_host: Option<String>,
+        #[arg(long, default_value = "6g")]
+        target_band: String,
+        #[arg(long)]
+        ping_target: Option<String>,
+        #[arg(long, default_value_t = 8)]
+        timeout_secs: u64,
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        #[arg(long, default_value = "root")]
+        ssh_user: String,
+        #[arg(long)]
+        ssh_opt: Vec<String>,
+    },
+    /// Trigger guarded OTA upgrade, A/B slot switch, backup slot sync, or stock restore via flash-ap.sh.
+    Upgrade {
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value = "root")]
+        user: String,
+        #[arg(long)]
+        switch_slot: Option<String>,
+        #[arg(long)]
+        sync_backup_slot: bool,
+        #[arg(long)]
+        restore_stock: Option<PathBuf>,
+        #[arg(long)]
+        execute: bool,
     },
     /// Run a roaming-aware LAN + Internet RF benchmark with 1 Hz throughput, CV%, retry%, and loaded ping.
     Bench {
@@ -1092,12 +1220,132 @@ async fn main() -> Result<()> {
             client_ip,
             arp_ssh,
             show_mac,
+            watch,
+            count,
             ssh_port,
             ssh_user,
             ssh_opt,
         } => {
             let host_list = resolve_host_list(file.as_deref(), hosts.as_deref())?;
-            let rep = rf_ops::locate_client(
+            if let Some(interval_s) = watch {
+                let iters = count.max(1);
+                let mut reports = Vec::new();
+                for idx in 0..iters {
+                    let rep = rf_ops::locate_client(
+                        &host_list,
+                        &ssh_user,
+                        ssh_port,
+                        &ssh_opt,
+                        client_mac.as_deref(),
+                        client_ip.as_deref(),
+                        arp_ssh.as_deref(),
+                        show_mac,
+                    )
+                    .await?;
+                    if !cli.json {
+                        print!("[{}/{}] ", idx + 1, iters);
+                        rf_ops::print_client_location_human(&rep);
+                    }
+                    reports.push(rep);
+                    if idx + 1 < iters {
+                        tokio::time::sleep(Duration::from_secs(interval_s.max(1))).await;
+                    }
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "samples": reports }))?);
+                }
+            } else {
+                let rep = rf_ops::locate_client(
+                    &host_list,
+                    &ssh_user,
+                    ssh_port,
+                    &ssh_opt,
+                    client_mac.as_deref(),
+                    client_ip.as_deref(),
+                    arp_ssh.as_deref(),
+                    show_mac,
+                )
+                .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    rf_ops::print_client_location_human(&rep);
+                }
+            }
+        }
+        Commands::RoamSync {
+            file,
+            hosts,
+            include_entries,
+            ssh_port,
+            ssh_user,
+            ssh_opt,
+        } => {
+            let host_list = resolve_host_list(file.as_deref(), hosts.as_deref())?;
+            let rep = roam_ops::roam_sync(&host_list, &ssh_user, ssh_port, &ssh_opt, include_entries).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                roam_ops::print_roam_sync_human(&rep);
+            }
+        }
+        Commands::RoamAudit {
+            file,
+            hosts,
+            ssh_port,
+            ssh_user,
+            ssh_opt,
+        } => {
+            let host_list = resolve_host_list(file.as_deref(), hosts.as_deref())?;
+            let rep = roam_ops::roam_audit(&host_list, &ssh_user, ssh_port, &ssh_opt).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                roam_ops::print_roam_audit_human(&rep);
+            }
+        }
+        Commands::SteerClient {
+            file,
+            hosts,
+            client_mac,
+            client_ip,
+            arp_ssh,
+            show_mac,
+            target_host,
+            target_band,
+            ssh_port,
+            ssh_user,
+            ssh_opt,
+        } => {
+            let host_list = resolve_host_list(file.as_deref(), hosts.as_deref())?;
+            let rep = roam_ops::steer_client(
+                &host_list,
+                &ssh_user,
+                ssh_port,
+                &ssh_opt,
+                client_mac.as_deref(),
+                client_ip.as_deref(),
+                arp_ssh.as_deref(),
+                show_mac,
+                target_host.as_deref(),
+                target_band.as_deref(),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::RoamOptimize {
+            file,
+            hosts,
+            client_mac,
+            client_ip,
+            arp_ssh,
+            show_mac,
+            ssh_port,
+            ssh_user,
+            ssh_opt,
+        } => {
+            let host_list = resolve_host_list(file.as_deref(), hosts.as_deref())?;
+            let rep = roam_ops::roam_optimize(
                 &host_list,
                 &ssh_user,
                 ssh_port,
@@ -1108,10 +1356,78 @@ async fn main() -> Result<()> {
                 show_mac,
             )
             .await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::RoamTest {
+            file,
+            hosts,
+            client_mac,
+            client_ip,
+            arp_ssh,
+            show_mac,
+            target_host,
+            target_band,
+            ping_target,
+            timeout_secs,
+            ssh_port,
+            ssh_user,
+            ssh_opt,
+        } => {
+            let host_list = resolve_host_list(file.as_deref(), hosts.as_deref())?;
+            let rep = roam_ops::roam_test(
+                &host_list,
+                &ssh_user,
+                ssh_port,
+                &ssh_opt,
+                client_mac.as_deref(),
+                client_ip.as_deref(),
+                arp_ssh.as_deref(),
+                show_mac,
+                target_host.as_deref(),
+                &target_band,
+                ping_target.as_deref(),
+                timeout_secs,
+            )
+            .await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                rf_ops::print_client_location_human(&rep);
+                roam_ops::print_roam_test_human(&rep);
+            }
+        }
+        Commands::Upgrade {
+            model,
+            bundle,
+            host,
+            user,
+            switch_slot,
+            sync_backup_slot,
+            restore_stock,
+            execute,
+        } => {
+            let script = Path::new("scripts/flash-ap.sh");
+            if !script.exists() {
+                bail!("scripts/flash-ap.sh not found in current working directory");
+            }
+            let mut cmd = Command::new(script);
+            cmd.args(["--model", &model, "--host", &host, "--user", &user])
+                .arg("--bundle")
+                .arg(&bundle);
+            if let Some(s) = switch_slot {
+                cmd.args(["--switch-slot", &s]);
+            }
+            if sync_backup_slot {
+                cmd.arg("--sync-backup-slot");
+            }
+            if let Some(rs) = restore_stock {
+                cmd.arg("--restore-stock").arg(rs);
+            }
+            if execute {
+                cmd.arg("--execute");
+            }
+            let status = cmd.status().await.context("run scripts/flash-ap.sh")?;
+            if !status.success() {
+                bail!("upgrade command failed (exit={status})");
             }
         }
         Commands::Bench {
@@ -1269,6 +1585,8 @@ async fn main() -> Result<()> {
                         pmf: Default::default(),
                         multicast_to_unicast: true,
                         isolate_clients: false,
+                        dtim_period: None,
+                        mld_id: None,
                     },
                 );
                 libreufi_schema::validate_site(&site)?;

@@ -34,6 +34,8 @@ pub struct InformSessionState {
     pub stun_url: Option<String>,
     pub locating: bool,
     pub blocked_actions: Vec<String>,
+    #[serde(default)]
+    pub compiled_by_build: Option<String>,
 }
 
 impl InformSessionState {
@@ -48,6 +50,7 @@ impl InformSessionState {
             stun_url: None,
             locating: false,
             blocked_actions: Vec::new(),
+            compiled_by_build: None,
         }
     }
 }

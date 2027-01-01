@@ -406,6 +406,26 @@ pub fn parse_unifi_system_cfg(
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|v| (1..=2346).contains(v))
             .or_else(|| base_radio.and_then(|r| r.rts_threshold));
+        let bss_color = kv
+            .get(&format!("radio.{idx}.bss_color"))
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|v| (1..=63).contains(v))
+            .or_else(|| base_radio.and_then(|r| r.bss_color));
+        let punct_bitmap = kv
+            .get(&format!("radio.{idx}.punct_bitmap"))
+            .and_then(|s| {
+                if let Some(hx) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u16::from_str_radix(hx, 16).ok()
+                } else {
+                    s.parse::<u16>().ok()
+                }
+            })
+            .or_else(|| base_radio.and_then(|r| r.punct_bitmap));
+        let mbssid_ema = kv
+            .get(&format!("radio.{idx}.mbssid"))
+            .or_else(|| kv.get("radio.mbssid"))
+            .map(|s| matches!(s.as_str(), "enabled" | "true" | "1" | "yes"))
+            .or_else(|| base_radio.and_then(|r| r.mbssid_ema));
         radios.push(ResolvedRadio {
             band,
             ifname: format!("radio{}", band.radio_index()),
@@ -418,6 +438,9 @@ pub fn parse_unifi_system_cfg(
             aql_threshold_us: base_radio.and_then(|r| r.aql_threshold_us),
             txq_limit_pkts: base_radio.and_then(|r| r.txq_limit_pkts),
             txq_memory_limit_bytes: base_radio.and_then(|r| r.txq_memory_limit_bytes),
+            bss_color,
+            punct_bitmap,
+            mbssid_ema,
         });
     }
 
@@ -548,6 +571,14 @@ pub fn parse_unifi_system_cfg(
             wds: is_enabled(kv.get(&format!("wireless.{idx}.wds"))),
             mobility_domain_override: None,
             ft_wildcard_key_hex,
+            dtim_period: kv
+                .get(&format!("wireless.{idx}.dtim_period"))
+                .and_then(|s| s.parse::<u8>().ok())
+                .filter(|&d| d >= 1),
+            mld_id: kv
+                .get(&format!("wireless.{idx}.mld"))
+                .or_else(|| kv.get(&format!("wireless.{idx}.mlo")))
+                .and_then(|s| s.parse::<u8>().ok()),
         });
     }
 
@@ -580,6 +611,7 @@ pub fn parse_unifi_system_cfg(
                     || (!has_vwire_uplink && is_enabled(kv.get("mesh.status"))),
                 allow_uplink: has_vwire_uplink || is_enabled(kv.get("connectivity.status")),
                 preferred_uplinks,
+                dual_band_downlink: false,
             })
         } else {
             None

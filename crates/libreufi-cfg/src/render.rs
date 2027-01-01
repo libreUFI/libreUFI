@@ -1,5 +1,6 @@
 use libreufi_schema::{
-    Band, DeviceConfig, FirewallAction, PmfMode, RoleConfig, WlanSecurity,
+    derive_bss_color, Band, DeviceConfig, FirewallAction, PmfMode, ResolvedWlan, RoleConfig,
+    WlanSecurity,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +34,14 @@ fn is_swconfig_qca8337_dual_ap(model: &str) -> bool {
         model.to_ascii_lowercase().as_str(),
         "uap-ac-mesh-pro" | "u7mp" | "unifiac-mesh-pro"
     )
+}
+
+fn effective_dtim(w: &ResolvedWlan) -> u8 {
+    w.dtim_period.filter(|&d| d >= 1).unwrap_or(if matches!(w.band, Band::Band5g | Band::Band6g) {
+        3
+    } else {
+        2
+    })
 }
 
 fn uci_encryption(sec: WlanSecurity, pmf: PmfMode) -> &'static str {
@@ -226,6 +235,11 @@ pub fn render_device_artifacts_with_uplink(
             wireless.push_str(&format!("\toption channel '{}'\n", uci_escape(&ch_val)));
             wireless.push_str(&format!("\toption htmode '{}'\n", uci_escape(&r.htmode)));
             wireless.push_str(&format!("\toption country '{}'\n", uci_escape(&cfg.country)));
+            wireless.push_str("\toption legacy_rates '0'\n");
+            if r.htmode.starts_with("HE") || r.htmode.starts_with("EHT") {
+                let color = derive_bss_color(&cfg.device_name, r.bss_color);
+                wireless.push_str(&format!("\toption he_bss_color '{color}'\n"));
+            }
             wireless.push_str(&format!(
                 "\toption disabled '{}'\n",
                 if r.disabled { "1" } else { "0" }
@@ -284,6 +298,7 @@ pub fn render_device_artifacts_with_uplink(
                 "\toption multicast_to_unicast_all '{}'\n",
                 if w.multicast_to_unicast { "1" } else { "0" }
             ));
+            wireless.push_str(&format!("\toption dtim_period '{}'\n", effective_dtim(w)));
             if w.rrm_80211k {
                 wireless.push_str("\toption ieee80211k '1'\n");
                 wireless.push_str("\toption rrm_neighbor_report '1'\n");
@@ -406,6 +421,8 @@ pub fn render_device_artifacts_with_uplink(
             }
             if r.htmode.starts_with("HE") || r.htmode.starts_with("EHT") {
                 h.push_str("ieee80211ax=1\n");
+                let color = derive_bss_color(&cfg.device_name, r.bss_color);
+                h.push_str(&format!("he_bss_color={color}\n"));
             }
             if r.htmode.starts_with("EHT") {
                 h.push_str("ieee80211be=1\n");
@@ -423,6 +440,7 @@ pub fn render_device_artifacts_with_uplink(
                 }
                 h.push_str(&format!("ignore_broadcast_ssid={}\n", if w.hidden { 1 } else { 0 }));
                 h.push_str(&format!("ap_isolate={}\n", if w.isolate_clients { 1 } else { 0 }));
+                h.push_str(&format!("dtim_period={}\n", effective_dtim(w)));
                 h.push_str(&format!("ieee80211w={}\n", w.pmf.uci_value()));
                 match w.security {
                     WlanSecurity::Open => {
