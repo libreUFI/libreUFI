@@ -442,6 +442,15 @@ stdenv.mkDerivation {
       if [ -x /usr/sbin/ubnt-fanctrl ] && [ -f "/usr/share/fanctrl/ubnt-fanctrl-$SYSID.conf" ]; then
         pidof ubnt-fanctrl >/dev/null 2>&1 || /usr/sbin/ubnt-fanctrl -c "/usr/share/fanctrl/ubnt-fanctrl-$SYSID.conf" >/dev/null 2>&1 &
       fi
+      if [ -e /sys/class/ui_leds/led_pattern ]; then
+        if grep -q '"led_enabled":[[:space:]]*false' /etc/libreufi/config.json 2>/dev/null; then
+          printf '0' > /sys/class/ui_leds/led_pattern 2>/dev/null || true
+        else
+          [ -w /sys/class/ui_leds/led_brightness ] && printf '255\n' > /sys/class/ui_leds/led_brightness 2>/dev/null || true
+          printf '1' > /sys/class/ui_leds/led_pattern 2>/dev/null || true
+        fi
+        [ -w /sys/class/ui_leds/led_tempo ] && printf '120' > /sys/class/ui_leds/led_tempo 2>/dev/null || true
+      fi
 
       if [ ! -e /var/run/hostapd/global ] && [ -x /usr/sbin/hostapd ]; then
         /usr/sbin/hostapd -s -g /var/run/hostapd/global -B -P /var/run/hostapd-global.pid >/dev/null 2>&1 || true

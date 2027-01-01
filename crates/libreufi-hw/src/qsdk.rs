@@ -819,28 +819,54 @@ fn ensure_dummy_pd_vap() {
     }
 }
 
-/// Apply AP LED status via QSDK `/proc/gpio/led_pattern` and `led_tempo`.
-/// `locate=true` blinks locate pattern (`12`), `led_enabled=true` sets steady blue (`1`),
-/// and `led_enabled=false` turns the LED off (`0`).
-pub fn set_qsdk_led_state(led_enabled: bool, locate: bool) {
-    let pattern_path = Path::new("/proc/gpio/led_pattern");
-    if !pattern_path.exists() {
-        return;
-    }
-    let tempo_path = Path::new("/proc/gpio/led_tempo");
-    if tempo_path.exists() {
-        let _ = fs::write(tempo_path, "120\n");
-    }
-    let pattern = if locate {
-        "12\n"
+/// Apply AP LED status via QSDK `/sys/class/ui_leds` (U7 IPQ5332 `ledtrig-ui`)
+/// and legacy `/proc/gpio/led_pattern` fallback.
+/// `locate=true` blinks fast locate pattern (`10` at `480` BPM),
+/// `led_enabled=true` sets steady blue (`1` at `120` BPM),
+/// and `led_enabled=false` turns the LED off (`0` at `120` BPM).
+pub fn write_qsdk_led_state_at(root: &Path, led_enabled: bool, locate: bool) {
+    let (pattern, tempo) = if locate {
+        ("10", "480")
     } else if led_enabled {
-        "1\n"
+        ("1", "120")
     } else {
-        "0\n"
+        ("0", "120")
     };
-    if let Err(e) = fs::write(pattern_path, pattern) {
-        warn!(error = %e, pattern = pattern.trim(), "failed to update QSDK LED pattern");
+
+    let ui_leds_dir = root.join("sys/class/ui_leds");
+    let ui_pattern_path = ui_leds_dir.join("led_pattern");
+    if ui_pattern_path.exists() {
+        let ui_brightness_path = ui_leds_dir.join("led_brightness");
+        if (locate || led_enabled) && ui_brightness_path.exists() {
+            if let Err(e) = fs::write(&ui_brightness_path, "255\n") {
+                warn!(error = %e, "failed to update QSDK ui_leds brightness");
+            }
+        }
+        if let Err(e) = fs::write(&ui_pattern_path, pattern) {
+            warn!(error = %e, pattern, "failed to update QSDK ui_leds pattern");
+        }
+        let ui_tempo_path = ui_leds_dir.join("led_tempo");
+        if ui_tempo_path.exists() {
+            if let Err(e) = fs::write(&ui_tempo_path, tempo) {
+                warn!(error = %e, tempo, "failed to update QSDK ui_leds tempo");
+            }
+        }
     }
+
+    let gpio_pattern_path = root.join("proc/gpio/led_pattern");
+    if gpio_pattern_path.exists() {
+        let gpio_tempo_path = root.join("proc/gpio/led_tempo");
+        if gpio_tempo_path.exists() {
+            let _ = fs::write(&gpio_tempo_path, format!("{tempo}\n"));
+        }
+        if let Err(e) = fs::write(&gpio_pattern_path, format!("{pattern}\n")) {
+            warn!(error = %e, pattern, "failed to update QSDK gpio LED pattern");
+        }
+    }
+}
+
+pub fn set_qsdk_led_state(led_enabled: bool, locate: bool) {
+    write_qsdk_led_state_at(Path::new("/"), led_enabled, locate);
 }
 
 /// Apply AP radios, user VAPs, and 4addr wireless mesh on QCA QSDK platforms.
@@ -1270,5 +1296,47 @@ mod tests {
         assert!(vap.contains("eht_oper_chwidth=1\n"));
         assert!(vap.contains("eht_oper_centr_freq_seg0_idx=42\n"));
         assert!(vap.contains("[DSSS_CCK-40][HT40+][SHORT-GI-40]\n"));
+    }
+
+    #[test]
+    fn writes_ui_leds_and_gpio_led_states() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("libreufi-led-test-{nanos}"));
+        let ui = root.join("sys/class/ui_leds");
+        let gpio = root.join("proc/gpio");
+        fs::create_dir_all(&ui).unwrap();
+        fs::create_dir_all(&gpio).unwrap();
+        fs::write(ui.join("led_brightness"), "0\n").unwrap();
+        fs::write(ui.join("led_pattern"), "20").unwrap();
+        fs::write(ui.join("led_tempo"), "120").unwrap();
+        fs::write(gpio.join("led_pattern"), "20\n").unwrap();
+        fs::write(gpio.join("led_tempo"), "120\n").unwrap();
+
+        write_qsdk_led_state_at(&root, true, false);
+        assert_eq!(fs::read_to_string(ui.join("led_brightness")).unwrap(), "255\n");
+        assert_eq!(fs::read_to_string(ui.join("led_pattern")).unwrap(), "1");
+        assert_eq!(fs::read_to_string(ui.join("led_tempo")).unwrap(), "120");
+        assert_eq!(fs::read_to_string(gpio.join("led_pattern")).unwrap(), "1\n");
+        assert_eq!(fs::read_to_string(gpio.join("led_tempo")).unwrap(), "120\n");
+
+        write_qsdk_led_state_at(&root, true, true);
+        assert_eq!(fs::read_to_string(ui.join("led_brightness")).unwrap(), "255\n");
+        assert_eq!(fs::read_to_string(ui.join("led_pattern")).unwrap(), "10");
+        assert_eq!(fs::read_to_string(ui.join("led_tempo")).unwrap(), "480");
+        assert_eq!(fs::read_to_string(gpio.join("led_pattern")).unwrap(), "10\n");
+        assert_eq!(fs::read_to_string(gpio.join("led_tempo")).unwrap(), "480\n");
+
+        fs::write(ui.join("led_brightness"), "100\n").unwrap();
+        write_qsdk_led_state_at(&root, false, false);
+        assert_eq!(fs::read_to_string(ui.join("led_brightness")).unwrap(), "100\n");
+        assert_eq!(fs::read_to_string(ui.join("led_pattern")).unwrap(), "0");
+        assert_eq!(fs::read_to_string(ui.join("led_tempo")).unwrap(), "120");
+        assert_eq!(fs::read_to_string(gpio.join("led_pattern")).unwrap(), "0\n");
+        assert_eq!(fs::read_to_string(gpio.join("led_tempo")).unwrap(), "120\n");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
