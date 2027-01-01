@@ -577,6 +577,134 @@ if [ "$TRACK" = "openwrt-sysupgrade" ]; then
 fi
 
 if [ "$TRACK" = "openwrt-ath79-nor" ]; then
+  if [ -n "$RESTORE_STOCK" ]; then
+    if [ "$HAS_SYSUPGRADE" != "yes" ]; then
+      echo "error: remote host lacks 'sysupgrade'; cannot run ath79 --restore-stock" >&2
+      exit 1
+    fi
+    if [ ! -s "$RESTORE_STOCK" ]; then
+      echo "error: missing or empty --restore-stock file '$RESTORE_STOCK'" >&2
+      exit 1
+    fi
+    STOCK_UIMAGE="$WORK_TMP/restore-stock-kernel0.uimage"
+    BS0_IMG="$WORK_TMP/restore-stock-bs0.bin"
+    python3 - "$RESTORE_STOCK" "$STOCK_UIMAGE" "$BS0_IMG" <<'ATH_RST_PY'
+import struct, sys, zlib
+from pathlib import Path
+
+src = Path(sys.argv[1]).read_bytes()
+dst = Path(sys.argv[2])
+bs_out = Path(sys.argv[3])
+slot_size = 0x790000  # 7,929,856 bytes (kernel0 limit)
+
+if len(src) >= 64 and src[:4] == b"\x27\x05\x19\x56":
+    uimg = src
+elif src.startswith(b"UBNT") or src.startswith(b"OPEN"):
+    off = None
+    for i in range(4, min(len(src) - 64, 4096)):
+        if src[i:i+4] in (b"PART", b"EMMC"):
+            dsz = struct.unpack(">I", src[i+48:i+52])[0]
+            if dsz > 0 and i + 56 + dsz <= len(src):
+                off = i
+                break
+    if off is None:
+        raise SystemExit("error: could not locate PART chunks in --restore-stock")
+    uimg = None
+    while off + 56 <= len(src):
+        tag = src[off:off+4]
+        if tag in (b"END.", b"ENDS") or tag not in (b"PART", b"EMMC"):
+            break
+        name = src[off+4:off+36].split(b"\x00", 1)[0].decode("ascii", "replace")
+        dsz = struct.unpack(">I", src[off+48:off+52])[0]
+        if name == "kernel0":
+            uimg = src[off+56:off+56+dsz]
+            break
+        off += 56 + dsz + 8
+    if uimg is None:
+        raise SystemExit("error: UBNT/OPEN container lacks kernel0 chunk")
+else:
+    raise SystemExit("error: --restore-stock must be a uImage or UBNT/OPEN container")
+
+if len(uimg) < 64 or uimg[:4] != b"\x27\x05\x19\x56":
+    raise SystemExit("error: extracted kernel0 does not start with uImage magic 27051956")
+stored_hcrc, _, ih_size = struct.unpack(">III", uimg[4:16])
+stored_dcrc = struct.unpack(">I", uimg[24:28])[0]
+hdr = bytearray(uimg[:64])
+hdr[4:8] = b"\x00\x00\x00\x00"
+calc_hcrc = zlib.crc32(hdr) & 0xffffffff
+if calc_hcrc != stored_hcrc:
+    raise SystemExit(f"error: uImage header CRC mismatch ({hex(calc_hcrc)} != {hex(stored_hcrc)})")
+if len(uimg) > slot_size or 64 + ih_size > slot_size:
+    raise SystemExit(f"error: kernel0 size ({len(uimg)} B, payload {64 + ih_size} B) exceeds kernel0 limit ({slot_size} B)")
+if 64 + ih_size > len(uimg):
+    raise SystemExit("error: truncated uImage payload")
+calc_dcrc = zlib.crc32(uimg[64:64+ih_size]) & 0xffffffff
+if calc_dcrc != stored_dcrc:
+    raise SystemExit(f"error: uImage data CRC mismatch ({hex(calc_dcrc)} != {hex(stored_dcrc)})")
+
+dst.write_bytes(uimg)
+bs_out.write_bytes(struct.pack(">II", 0, 0xa34de82b))
+ATH_RST_PY
+
+    STOCK_SZ="$(file_size "$STOCK_UIMAGE")"
+    STOCK_SHA="$(sha256_file "$STOCK_UIMAGE")"
+    BS0_SHA="$(sha256_file "$BS0_IMG")"
+    echo "Verified stock ath79 kernel0 uImage: $STOCK_SZ bytes, sha256=$STOCK_SHA"
+
+    TARGET_MTD="$(ssh "${SSH_OPTS[@]}" "$TARGET" 'cat /proc/mtd')"
+    if ! printf '%s\n' "$TARGET_MTD" | grep -qE '^mtd[0-9]+:[[:space:]]+00f20000[[:space:]]+[0-9a-f]+[[:space:]]+"firmware"'; then
+      echo "error: target /proc/mtd lacks expected 00f20000 \"firmware\" partition; aborting" >&2
+      exit 1
+    fi
+    BS_MTD_NAME="$(printf '%s\n' "$TARGET_MTD" | awk -F: '/"bs"$/ && $2 ~ /00020000/ {gsub(/ /,"",$1); print $1; exit}')"
+    if [ -z "$BS_MTD_NAME" ]; then
+      echo "error: target /proc/mtd lacks expected 00020000 \"bs\" partition; aborting" >&2
+      exit 1
+    fi
+    CUR_BS_HEX="$(ssh "${SSH_OPTS[@]}" "$TARGET" "head -c 8 '/dev/$BS_MTD_NAME' | hexdump -v -e '1/1 \"%02x\"'")"
+    if [ "$CUR_BS_HEX" != "00000000a34de82b" ]; then
+      echo "Resetting /dev/$BS_MTD_NAME from '$CUR_BS_HEX' to Slot 0 (00000000a34de82b)..."
+      ssh "${SSH_OPTS[@]}" "$TARGET" "cat > /tmp/libreufi-bs0.bin" < "$BS0_IMG"
+      ssh "${SSH_OPTS[@]}" "$TARGET" sh -s -- "$BS_MTD_NAME" "$BS0_SHA" <<'ATH_BS_EOF'
+set -eu
+BSMTD="$1"; BSSHA="$2"
+mtd write /tmp/libreufi-bs0.bin bs
+rm -f /tmp/libreufi-bs0.bin
+CHK="$(head -c 8 "/dev/$BSMTD" | sha256sum | awk '{print $1}')"
+if [ "$CHK" != "$BSSHA" ]; then
+  echo "error: bs readback SHA-256 mismatch on /dev/$BSMTD ($CHK != $BSSHA)" >&2
+  exit 1
+fi
+echo "Verified bs readback ($CHK)."
+ATH_BS_EOF
+    else
+      echo "Verified /dev/$BS_MTD_NAME already selects Slot 0 (00000000a34de82b)."
+    fi
+
+    REMOTE_STOCK="/tmp/libreufi-restore-stock.uimage"
+    echo "Uploading stock kernel0 uImage ($STOCK_SZ B) to $TARGET:$REMOTE_STOCK..."
+    ssh "${SSH_OPTS[@]}" "$TARGET" "cat > '$REMOTE_STOCK'" < "$STOCK_UIMAGE"
+    REMOTE_STOCK_SHA="$(ssh "${SSH_OPTS[@]}" "$TARGET" "sha256sum '$REMOTE_STOCK' | awk '{print \$1}'")"
+    if [ "$REMOTE_STOCK_SHA" != "$STOCK_SHA" ]; then
+      ssh "${SSH_OPTS[@]}" "$TARGET" "rm -f '$REMOTE_STOCK'" || true
+      echo "error: remote stock uImage SHA-256 mismatch ($REMOTE_STOCK_SHA != $STOCK_SHA); aborting" >&2
+      exit 1
+    fi
+    echo "Validating image with sysupgrade -T -F..."
+    ssh "${SSH_OPTS[@]}" "$TARGET" "sysupgrade -T -F '$REMOTE_STOCK'"
+    echo "Launching sysupgrade -n -F to restore stock UniFi firmware..."
+    set +e
+    ssh "${SSH_OPTS[@]}" -o ServerAliveInterval=3 -o ServerAliveCountMax=2 "$TARGET" "sysupgrade -n -F '$REMOTE_STOCK'"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 246 ] && [ "$rc" -ne 255 ]; then
+      echo "error: sysupgrade -n -F failed with exit code $rc" >&2
+      exit "$rc"
+    fi
+    echo "Done. Rebooting $MODEL into stock UniFi firmware (allow ~120-160s for SPI-NOR write and boot)."
+    exit 0
+  fi
+
   if [ "$HAS_SYSUPGRADE" = "yes" ] && [ "$IS_LIBREUFI" = "yes" ]; then
     run_openwrt_sysupgrade
     exit 0
