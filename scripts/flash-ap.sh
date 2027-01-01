@@ -835,8 +835,8 @@ if b"Ubiquiti Linux 6." in d or b"Linux-4.4" in d:
     "$HLOS0_DEV" "$HLOS1_DEV" "$LOG_DEV" "$BS_DEV" \
     "$KERNEL_SIZE" "$ROOT_SIZE" \
     "$KERNEL_SHA" "$ROOT_SHA" "$BS_TRIAL_SHA" \
-    "$UBOOT_DEV" "$REMOTE_UBOOT" "$UBOOT_IMG_SIZE" "$UBOOT_IMG_SHA" \
-    "$REMOTE_STOCK0" "$STOCK_SLOT0_SIZE" "$STOCK_SLOT0_SHA" <<'REMOTE_EOF'
+    "${UBOOT_DEV:--}" "${REMOTE_UBOOT:--}" "$UBOOT_IMG_SIZE" "${UBOOT_IMG_SHA:--}" \
+    "${REMOTE_STOCK0:--}" "$STOCK_SLOT0_SIZE" "${STOCK_SLOT0_SHA:--}" <<'REMOTE_EOF'
 set -eu
 RK="$1"; RR="$2"; RB="$3"
 HLOS0="$4"; HLOS1="$5"; LOGDEV="$6"; BSDEV="$7"
@@ -844,6 +844,11 @@ KSIZE="$8"; RSIZE="$9"
 KSHA="${10}"; RSHA="${11}"; BSHA="${12}"
 UBOOTDEV="${13}"; RU="${14}"; USIZE="${15}"; USHA="${16}"
 RS0="${17}"; S0SIZE="${18}"; S0SHA="${19}"
+[ "$UBOOTDEV" = "-" ] && UBOOTDEV=""
+[ "$RU" = "-" ] && RU=""
+[ "$USHA" = "-" ] && USHA=""
+[ "$RS0" = "-" ] && RS0=""
+[ "$S0SHA" = "-" ] && S0SHA=""
 
 P1_START="$(cat "/sys/class/block/$(basename "$HLOS0")/start")"
 P2_START="$(cat "/sys/class/block/$(basename "$HLOS1")/start")"
