@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="libreUFI: reproducible Nix firmware, OpenSSH 10.6p2, and Rust control plane for UniFi hardware">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#09111E"/>
+      <stop offset="55%" stop-color="#0F1D32"/>
+      <stop offset="100%" stop-color="#081623"/>
+    </linearGradient>
+    <radialGradient id="spot" cx="15%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.24"/>
+      <stop offset="60%" stop-color="#38BDF8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#09111E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <radialGradient id="apBody" cx="42%" cy="34%" r="68%">
+      <stop offset="0%" stop-color="#223852"/>
+      <stop offset="100%" stop-color="#0A1422"/>
+    </radialGradient>
+    <linearGradient id="wordmarkGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <clipPath id="cardClip">
+      <rect x="8" y="8" width="1264" height="344" rx="28"/>
+    </clipPath>
+    <clipPath id="iconClip">
+      <rect x="0" y="0" width="232" height="232" rx="52"/>
+    </clipPath>
+  </defs>
+
+  <rect x="8" y="8" width="1264" height="344" rx="28" fill="url(#bg)"/>
+  <g clip-path="url(#cardClip)">
+    <rect x="8" y="8" width="1264" height="344" fill="url(#spot)"/>
+
+    <!-- Subtle concentric RF arcs on right background -->
+    <g fill="none" stroke="#10B981" stroke-opacity="0.08" stroke-width="2">
+      <circle cx="1180" cy="180" r="120"/>
+      <circle cx="1180" cy="180" r="190"/>
+      <circle cx="1180" cy="180" r="260"/>
+      <circle cx="1180" cy="180" r="330"/>
+    </g>
+
+    <!-- Embedded emblem scaled cleanly -->
+    <g transform="translate(64,64)">
+      <rect x="0" y="0" width="232" height="232" rx="52" fill="#0B1424" stroke="url(#accent)" stroke-width="4"/>
+      <g clip-path="url(#iconClip)">
+        <g transform="scale(0.2265625)">
+          <circle cx="512" cy="512" r="416" fill="none" stroke="#38BDF8" stroke-width="4" stroke-dasharray="14 22" opacity="0.28"/>
+          <path d="M 274 274 A 336 336 0 0 1 750 274" fill="none" stroke="url(#accent)" stroke-width="14" stroke-linecap="round" opacity="0.52"/>
+          <path d="M 326 326 A 264 264 0 0 1 698 326" fill="none" stroke="url(#accent)" stroke-width="16" stroke-linecap="round" opacity="0.74"/>
+          <path d="M 750 750 A 336 336 0 0 1 274 750" fill="none" stroke="url(#accent)" stroke-width="14" stroke-linecap="round" opacity="0.52"/>
+          <path d="M 698 698 A 264 264 0 0 1 326 698" fill="none" stroke="url(#accent)" stroke-width="16" stroke-linecap="round" opacity="0.74"/>
+          <circle cx="512" cy="176" r="18" fill="#10B981"/>
+          <circle cx="232" cy="338" r="14" fill="#38BDF8"/>
+          <circle cx="792" cy="338" r="14" fill="#38BDF8"/>
+          <circle cx="232" cy="686" r="14" fill="#38BDF8"/>
+          <circle cx="792" cy="686" r="14" fill="#38BDF8"/>
+          <circle cx="512" cy="848" r="18" fill="#10B981"/>
+          <circle cx="512" cy="512" r="212" fill="url(#apBody)" stroke="url(#accent)" stroke-width="14" stroke-opacity="0.78"/>
+          <circle cx="512" cy="512" r="112" fill="#0B1626" stroke="url(#accent)" stroke-width="22"/>
+          <path d="M 512 454 L 560 474 L 560 518 C 560 549 538 573 512 586 C 486 573 464 549 464 518 L 464 474 Z"
+                fill="#0B1626" stroke="url(#accent)" stroke-width="12" stroke-linejoin="round"/>
+          <path d="M 494 516 L 507 529 L 533 501"
+                fill="none" stroke="#6EE7B7" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+        </g>
+      </g>
+    </g>
+
+    <!-- Wordmark -->
+    <text x="348" y="158" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="94" font-weight="800" letter-spacing="-2.5">
+      <tspan fill="#F8FAFC">libre</tspan><tspan fill="url(#wordmarkGrad)">UFI</tspan>
+    </text>
+
+    <!-- Tagline -->
+    <text x="352" y="208" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20.5" font-weight="500" fill="#CBD5E1">
+      Reproducible Nix Firmware, OpenSSH 10.6p2 &amp; Rust Control Plane for UniFi
+    </text>
+
+    <!-- Feature pills -->
+    <g transform="translate(352,244)" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="0.5">
+      <rect x="0" y="0" width="256" height="36" rx="18" fill="#10B981" fill-opacity="0.14" stroke="#10B981" stroke-opacity="0.55" stroke-width="1.5"/>
+      <text x="128" y="23" text-anchor="middle" fill="#6EE7B7">DE-UNIFIED &amp; ZERO DROPBEAR</text>
+
+      <rect x="270" y="0" width="294" height="36" rx="18" fill="#38BDF8" fill-opacity="0.13" stroke="#38BDF8" stroke-opacity="0.52" stroke-width="1.5"/>
+      <text x="417" y="23" text-anchor="middle" fill="#7DD3FC">4 CONTROL MODES + UNIFI COMPAT</text>
+
+      <rect x="578" y="0" width="286" height="36" rx="18" fill="#94A3B8" fill-opacity="0.12" stroke="#94A3B8" stroke-opacity="0.45" stroke-width="1.5"/>
+      <text x="721" y="23" text-anchor="middle" fill="#E2E8F0">DUAL-SLOT A/B &amp; AUTO-ROLLBACK</text>
+    </g>
+  </g>
+
+  <rect x="8" y="8" width="1264" height="344" rx="28" fill="none" stroke="url(#accent)" stroke-width="2" stroke-opacity="0.45"/>
+</svg>

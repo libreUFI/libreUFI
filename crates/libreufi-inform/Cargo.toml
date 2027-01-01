@@ -1,0 +1,24 @@
+[package]
+name = "libreufi-inform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+cbc.workspace = true
+cipher.workspace = true
+flate2.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+libreufi-cfg.workspace = true
+libreufi-hw.workspace = true
+libreufi-schema.workspace = true
+md-5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snap.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

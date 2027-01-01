@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>libreUFI Controller</title>
+<style>
+  :root { color-scheme: dark; --bg: #0f1115; --card: #171a21; --line: #272c38; --fg: #e6e9ef; --muted: #8b93a7; --ok: #3fb950; --warn: #d29922; --accent: #58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--line); background: #12151b; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: 0.2px; }
+  .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: #245a30; background: #122819; }
+  main { max-width: 1120px; margin: 0 auto; padding: 24px; display: grid; gap: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .metric { font-size: 28px; font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .tag { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--line); color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>libreUFI Controller</h1>
+  <span id="health" class="pill">connecting...</span>
+</header>
+<main>
+  <section class="grid">
+    <div class="card"><h2>Site</h2><div id="site-name" class="metric">-</div></div>
+    <div class="card"><h2>Devices</h2><div id="dev-count" class="metric">0</div></div>
+    <div class="card"><h2>Wireless Clients</h2><div id="sta-count" class="metric">0</div></div>
+    <div class="card"><h2>WLANs</h2><div id="wlan-count" class="metric">0</div></div>
+  </section>
+  <section class="card">
+    <h2>Fleet Inventory</h2>
+    <table>
+      <thead><tr><th>Name</th><th>Role</th><th>Model</th><th>Host</th><th>Authority</th><th>Status</th></tr></thead>
+      <tbody id="devices-body"><tr><td colspan="6">Loading...</td></tr></tbody>
+    </table>
+  </section>
+  <section class="card">
+    <h2>Connected Clients</h2>
+    <table>
+      <thead><tr><th>MAC</th><th>Device</th><th>SSID</th><th>Band</th><th>RSSI</th><th>Rates</th></tr></thead>
+      <tbody id="clients-body"><tr><td colspan="6">No live check-ins yet</td></tr></tbody>
+    </table>
+  </section>
+</main>
+<script>
+async function refresh() {
+  try {
+    const [h, d, c] = await Promise.all([
+      fetch('/api/v1/health').then(r => r.json()),
+      fetch('/api/v1/devices').then(r => r.json()),
+      fetch('/api/v1/clients').then(r => r.json()),
+    ]);
+    const hp = document.getElementById('health');
+    hp.textContent = h.status === 'ok' ? 'online' : 'degraded';
+    hp.className = 'pill ' + (h.status === 'ok' ? 'ok' : '');
+    document.getElementById('site-name').textContent = h.site || 'unconfigured';
+    document.getElementById('dev-count').textContent = d.devices.length;
+    document.getElementById('sta-count').textContent = c.clients.length;
+    document.getElementById('wlan-count').textContent = h.wlan_count ?? 0;
+
+    const db = document.getElementById('devices-body');
+    db.innerHTML = d.devices.length ? d.devices.map(dev =>
+      `<tr><td class="mono">${dev.name}</td><td><span class="tag">${dev.role}</span></td><td>${dev.model}</td><td class="mono">${dev.host}</td><td>${dev.authority}</td><td>${dev.online ? 'online' : 'configured'}</td></tr>`
+    ).join('') : '<tr><td colspan="6">No devices defined</td></tr>';
+
+    const cb = document.getElementById('clients-body');
+    cb.innerHTML = c.clients.length ? c.clients.map(st =>
+      `<tr><td class="mono">${st.mac}</td><td class="mono">${st.device}</td><td>${st.ssid}</td><td>${st.band}</td><td>${st.rssi_dbm} dBm</td><td class="mono">${st.rx_rate_mbps}/${st.tx_rate_mbps} Mbps</td></tr>`
+    ).join('') : '<tr><td colspan="6">No live client check-ins</td></tr>';
+  } catch (err) {
+    document.getElementById('health').textContent = 'offline';
+  }
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
