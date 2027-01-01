@@ -537,7 +537,7 @@ PRESERVE_EOF
     rc=$?
     set -e
   fi
-  if [ "$rc" -ne 0 ] && [ "$rc" -ne 255 ]; then
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 246 ] && [ "$rc" -ne 255 ]; then
     echo "error: sysupgrade failed with exit code $rc" >&2
     exit "$rc"
   fi
