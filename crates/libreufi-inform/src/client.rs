@@ -278,6 +278,8 @@ pub fn build_inform_payload_with_telemetry(
                         "tx_power_mode": if r.tx_power_dbm.is_some() { "custom" } else { "auto" },
                         "tx_power": r.tx_power_dbm.unwrap_or(20),
                         "nss": 2,
+                        "builtin_antenna": true,
+                        "builtin_ant_gain": 4,
                         "is_11ac": true,
                         "is_11ax": true,
                         "is_11be": true,
@@ -295,6 +297,11 @@ pub fn build_inform_payload_with_telemetry(
                         "tx_power_mode": if r.tx_power_dbm.is_some() { "custom" } else { "auto" },
                         "tx_power": r.tx_power_dbm.unwrap_or(20),
                         "nss": 2,
+                        "builtin_antenna": true,
+                        "builtin_ant_gain": 5,
+                        "has_dfs": true,
+                        "has_fccdfs": true,
+                        "has_ht160": true,
                         "is_11ac": true,
                         "is_11ax": true,
                         "is_11be": true,
@@ -312,6 +319,10 @@ pub fn build_inform_payload_with_telemetry(
                         "tx_power_mode": if r.tx_power_dbm.is_some() { "custom" } else { "auto" },
                         "tx_power": r.tx_power_dbm.unwrap_or(20),
                         "nss": 2,
+                        "builtin_antenna": true,
+                        "builtin_ant_gain": 6,
+                        "has_ht160": true,
+                        "has_ht320": true,
                         "is_11ac": true,
                         "is_11ax": true,
                         "is_11be": true,
@@ -405,6 +416,8 @@ pub fn build_inform_payload_with_telemetry(
                 "radio": "ng",
                 "name": "wifi0",
                 "nss": 2,
+                "builtin_antenna": true,
+                "builtin_ant_gain": 4,
                 "is_11ac": true,
                 "is_11ax": true,
                 "is_11be": true,
@@ -417,6 +430,11 @@ pub fn build_inform_payload_with_telemetry(
                 "radio": "na",
                 "name": "wifi1",
                 "nss": 2,
+                "builtin_antenna": true,
+                "builtin_ant_gain": 5,
+                "has_dfs": true,
+                "has_fccdfs": true,
+                "has_ht160": true,
                 "is_11ac": true,
                 "is_11ax": true,
                 "is_11be": true,
@@ -429,6 +447,10 @@ pub fn build_inform_payload_with_telemetry(
                 "radio": "6e",
                 "name": "wifi2",
                 "nss": 2,
+                "builtin_antenna": true,
+                "builtin_ant_gain": 6,
+                "has_ht160": true,
+                "has_ht320": true,
                 "is_11ac": true,
                 "is_11ax": true,
                 "is_11be": true,
@@ -499,7 +521,9 @@ pub fn build_inform_payload_with_telemetry(
         }
     };
 
-    let inform_version = if tel.fw_version.starts_with("libreufi-") {
+    let inform_version = if tel.fw_version.starts_with("libreufi-")
+        || tel.fw_version.starts_with("librefi-")
+    {
         if is_u7mp {
             "6.8.2.15592".to_string()
         } else {
