@@ -463,6 +463,7 @@ impl HardwareBackend for SimBackend {
                 fq_limit_pkts: Some(8192),
                 fq_memory_limit_bytes: Some(30408704),
                 rts_threshold: Some(-1),
+                ani_enable: None,
                 active_user_vaps: 1,
                 active_user_sta_count: 1,
                 user_tx_bytes: 128_000_000,
@@ -951,6 +952,8 @@ impl ApplyHook for NativeLinuxBackend {
                         aql_threshold_us: r.aql_threshold_us,
                         txq_limit_pkts: r.txq_limit_pkts,
                         txq_memory_limit_bytes: r.txq_memory_limit_bytes,
+                        ani_enable: None,
+                        ppe_bridge_offload: None,
                         station_airtime_weight: None,
                     };
                     let phy_idx = resolve_linux_phy_idx(&self.root_prefix, r.band.as_str())

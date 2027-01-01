@@ -43,10 +43,6 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "libreUFI ${binName}";
     mainProgram = binName;
-    license = with lib.licenses; [
-      mit
-      asl20
-    ];
     platforms = lib.platforms.unix;
   };
 }

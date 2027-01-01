@@ -131,9 +131,52 @@ fn tool_definitions() -> Value {
                     "txq_memory_limit_bytes": { "type": "integer", "minimum": 524288, "maximum": 67108864 },
                     "rts_threshold": { "type": "integer", "minimum": 1, "maximum": 2347 },
                     "clear_rts": { "type": "boolean", "default": false },
+                    "ani_enable": { "type": "boolean" },
+                    "ppe_bridge_offload": { "type": "boolean" },
                     "site_path": { "type": "string" },
                     "device": { "type": "string" },
                     "confirm_timeout_secs": { "type": "integer", "minimum": 15, "default": 60 }
+                }
+            }
+        },
+        {
+            "name": "locate_wireless_client",
+            "description": "Locate which AP, VAP, band, channel, RSSI, and PHY rate a wireless client is currently using across the fleet (MAC redacted by default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_path": { "type": "string" },
+                    "hosts": { "type": "array", "items": { "type": "string" } },
+                    "client_mac": { "type": "string" },
+                    "client_ip": { "type": "string" },
+                    "arp_ssh": { "type": "string" },
+                    "show_mac": { "type": "boolean", "default": false },
+                    "ssh_user": { "type": "string", "default": "root" },
+                    "ssh_port": { "type": "integer", "default": 22 }
+                }
+            }
+        },
+        {
+            "name": "run_rf_benchmark",
+            "description": "Run a roaming-aware LAN + Internet RF benchmark with 1 Hz throughput, CV%, retry%, loaded gateway ping, and mesh backhaul snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "site_path": { "type": "string" },
+                    "hosts": { "type": "array", "items": { "type": "string" } },
+                    "client_mac": { "type": "string" },
+                    "client_ip": { "type": "string" },
+                    "arp_ssh": { "type": "string" },
+                    "lan_url": { "type": "string" },
+                    "lan_server_ssh": { "type": "string" },
+                    "lan_bind_ip": { "type": "string" },
+                    "lan_port": { "type": "integer", "default": 18765 },
+                    "lan_megabytes": { "type": "integer", "default": 200 },
+                    "ping_target": { "type": "string" },
+                    "internet_url": { "type": "string" },
+                    "no_internet": { "type": "boolean", "default": false },
+                    "ssh_user": { "type": "string", "default": "root" },
+                    "ssh_port": { "type": "integer", "default": 22 }
                 }
             }
         }
@@ -397,6 +440,8 @@ async fn run_tool(name: &str, args: &Value, default_site: Option<&PathBuf>) -> R
                         .get("txq_memory_limit_bytes")
                         .and_then(|v| v.as_u64())
                         .map(|v| v as u32),
+                    ani_enable: args.get("ani_enable").and_then(|v| v.as_bool()),
+                    ppe_bridge_offload: args.get("ppe_bridge_offload").and_then(|v| v.as_bool()),
                     station_airtime_weight: None,
                 };
                 crate::ssh_rpc_call(
@@ -411,6 +456,68 @@ async fn run_tool(name: &str, args: &Value, default_site: Option<&PathBuf>) -> R
             } else {
                 anyhow::bail!("provide either site_path (commit-confirmed apply) or host + band (live tuning)")
             }
+        }
+        "locate_wireless_client" => {
+            let hosts: Vec<String> = if let Some(arr) = args.get("hosts").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+            } else {
+                let p = resolve_path()?;
+                crate::resolve_host_list(Some(&p), None)?
+            };
+            let ssh_user = args.get("ssh_user").and_then(|v| v.as_str()).unwrap_or("root");
+            let ssh_port = args.get("ssh_port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
+            let show_mac = args.get("show_mac").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rep = crate::rf_ops::locate_client(
+                &hosts,
+                ssh_user,
+                ssh_port,
+                &[],
+                args.get("client_mac").and_then(|v| v.as_str()),
+                args.get("client_ip").and_then(|v| v.as_str()),
+                args.get("arp_ssh").and_then(|v| v.as_str()),
+                show_mac,
+            )
+            .await?;
+            Ok(serde_json::to_value(rep)?)
+        }
+        "run_rf_benchmark" => {
+            let hosts: Vec<String> = if let Some(arr) = args.get("hosts").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+            } else {
+                let p = resolve_path()?;
+                crate::resolve_host_list(Some(&p), None)?
+            };
+            let ssh_user = args.get("ssh_user").and_then(|v| v.as_str()).unwrap_or("root");
+            let ssh_port = args.get("ssh_port").and_then(|v| v.as_u64()).unwrap_or(22) as u16;
+            let no_inet = args.get("no_internet").and_then(|v| v.as_bool()).unwrap_or(false);
+            let inet = if no_inet {
+                None
+            } else {
+                Some(
+                    args.get("internet_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("https://speed.cloudflare.com/__down?bytes=50000000"),
+                )
+            };
+            let rep = crate::rf_ops::run_bench(
+                &hosts,
+                ssh_user,
+                ssh_port,
+                &[],
+                args.get("client_mac").and_then(|v| v.as_str()),
+                args.get("client_ip").and_then(|v| v.as_str()),
+                args.get("arp_ssh").and_then(|v| v.as_str()),
+                false,
+                args.get("lan_url").and_then(|v| v.as_str()),
+                args.get("lan_server_ssh").and_then(|v| v.as_str()),
+                args.get("lan_bind_ip").and_then(|v| v.as_str()),
+                args.get("lan_port").and_then(|v| v.as_u64()).unwrap_or(18765) as u16,
+                args.get("lan_megabytes").and_then(|v| v.as_u64()).unwrap_or(200),
+                args.get("ping_target").and_then(|v| v.as_str()),
+                inet,
+            )
+            .await?;
+            Ok(serde_json::to_value(rep)?)
         }
         other => anyhow::bail!("unknown MCP tool '{other}'"),
     }

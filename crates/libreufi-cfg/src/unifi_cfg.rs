@@ -370,16 +370,26 @@ pub fn parse_unifi_system_cfg(
             .get(&format!("radio.{idx}.ieee_mode"))
             .map(|s| s.as_str())
             .unwrap_or("");
-        let width_mhz = width_from_ieee_mode(ieee_mode).unwrap_or_else(|| {
-            match kv.get(&format!("radio.{idx}.cwm.mode")).map(|s| s.as_str()) {
-                Some("0") => 20,
-                Some("1") => 40,
-                Some("2") => 80,
-                Some("3") => 160,
-                Some("4") => 320,
-                _ => band.default_width_mhz(),
-            }
-        });
+        let chanbw_mhz = kv
+            .get(&format!("radio.{idx}.chanbw"))
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|w| matches!(w, 20 | 40 | 80 | 160 | 320));
+        let width_mhz = chanbw_mhz
+            .or_else(|| width_from_ieee_mode(ieee_mode))
+            .or_else(|| {
+                kv.get(&format!("radio.{idx}.mode"))
+                    .and_then(|m| width_from_ieee_mode(m))
+            })
+            .unwrap_or_else(|| {
+                match kv.get(&format!("radio.{idx}.cwm.mode")).map(|s| s.as_str()) {
+                    Some("0") => 20,
+                    Some("1") => 40,
+                    Some("2") => 80,
+                    Some("3") => 160,
+                    Some("4") => 320,
+                    _ => band.default_width_mhz(),
+                }
+            });
         let htmode = kv
             .get(&format!("radio.{idx}.htmode"))
             .cloned()

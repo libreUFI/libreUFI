@@ -1,4 +1,5 @@
 mod mcp;
+mod rf_ops;
 mod serve;
 
 use anyhow::{bail, Context, Result};
@@ -140,6 +141,92 @@ enum Commands {
         rts_threshold: Option<u16>,
         #[arg(long)]
         clear_rts: bool,
+        #[arg(long)]
+        ani_enable: Option<bool>,
+        #[arg(long)]
+        ppe_bridge_offload: Option<bool>,
+    },
+    /// Locate which AP, VAP, band, channel, and RSSI a wireless client currently uses.
+    LocateClient {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        /// Comma-separated AP hosts (alternative to --file).
+        #[arg(long)]
+        hosts: Option<String>,
+        #[arg(long)]
+        client_mac: Option<String>,
+        #[arg(long)]
+        client_ip: Option<String>,
+        /// Gateway SSH target for `ip neigh` MAC lookup (never prints MAC unless --show-mac).
+        #[arg(long)]
+        arp_ssh: Option<String>,
+        #[arg(long)]
+        show_mac: bool,
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        #[arg(long, default_value = "root")]
+        ssh_user: String,
+        #[arg(long)]
+        ssh_opt: Vec<String>,
+    },
+    /// Run a roaming-aware LAN + Internet RF benchmark with 1 Hz throughput, CV%, retry%, and loaded ping.
+    Bench {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        /// Comma-separated AP hosts to monitor for roaming and mesh link telemetry.
+        #[arg(long)]
+        hosts: Option<String>,
+        #[arg(long)]
+        client_mac: Option<String>,
+        #[arg(long)]
+        client_ip: Option<String>,
+        #[arg(long)]
+        arp_ssh: Option<String>,
+        #[arg(long)]
+        show_mac: bool,
+        #[arg(long)]
+        lan_url: Option<String>,
+        #[arg(long)]
+        lan_server_ssh: Option<String>,
+        #[arg(long)]
+        lan_bind_ip: Option<String>,
+        #[arg(long, default_value_t = 18765)]
+        lan_port: u16,
+        #[arg(long, default_value_t = 200)]
+        lan_megabytes: u64,
+        #[arg(long)]
+        ping_target: Option<String>,
+        #[arg(long, default_value = "https://speed.cloudflare.com/__down?bytes=50000000")]
+        internet_url: String,
+        #[arg(long)]
+        no_internet: bool,
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        #[arg(long, default_value = "root")]
+        ssh_user: String,
+        #[arg(long)]
+        ssh_opt: Vec<String>,
+    },
+    /// Coordinate a self-healing 5 GHz mesh channel switch between root and child APs with auto-rollback.
+    MeshSwitchChannel {
+        #[arg(long)]
+        root_host: String,
+        #[arg(long)]
+        child_host: String,
+        #[arg(long)]
+        channel: u16,
+        #[arg(long, default_value_t = 80)]
+        width: u16,
+        #[arg(long)]
+        gateway_ip: String,
+        #[arg(long, default_value_t = 145)]
+        rollback_secs: u64,
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        #[arg(long, default_value = "root")]
+        ssh_user: String,
+        #[arg(long)]
+        ssh_opt: Vec<String>,
     },
     /// Print fleet topology (networks, WLANs, devices, and future switch/gateway links).
     Topology {
@@ -294,30 +381,38 @@ pub async fn ssh_rpc_call(
     ssh_rpc_call_with_timeout(user, host, port, extra_opts, method, params, Duration::from_secs(15)).await
 }
 
-pub async fn ssh_rpc_call_with_timeout(
+async fn ssh_rpc_once(
     user: &str,
     host: &str,
     port: u16,
     extra_opts: &[String],
     method: &str,
-    params: Value,
+    params: &Value,
     timeout: Duration,
-) -> Result<Value> {
+    remote_cmd: Option<&str>,
+) -> Result<(String, std::process::ExitStatus)> {
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
         .arg("ConnectTimeout=5")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=no")
+        .arg("-o")
+        .arg("UserKnownHostsFile=/dev/null")
         .arg("-p")
         .arg(port.to_string());
     for opt in extra_opts {
         cmd.arg("-o").arg(opt);
     }
-    cmd.arg(format!("{user}@{host}"))
-        .arg("-s")
-        .arg("libreufi")
-        .stdin(Stdio::piped())
+    cmd.arg(format!("{user}@{host}"));
+    if let Some(rc) = remote_cmd {
+        cmd.arg(rc);
+    } else {
+        cmd.arg("-s").arg("libreufi");
+    }
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -338,11 +433,39 @@ pub async fn ssh_rpc_call_with_timeout(
 
     let mut reader = BufReader::new(stdout);
     let mut reply_line = String::new();
-    let n = tokio::time::timeout(timeout, reader.read_line(&mut reply_line))
+    let _ = tokio::time::timeout(timeout, reader.read_line(&mut reply_line))
         .await
         .context("ssh rpc timeout")??;
     let status = child.wait().await?;
-    if n == 0 {
+    Ok((reply_line, status))
+}
+
+pub async fn ssh_rpc_call_with_timeout(
+    user: &str,
+    host: &str,
+    port: u16,
+    extra_opts: &[String],
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let (mut reply_line, mut status) =
+        ssh_rpc_once(user, host, port, extra_opts, method, &params, timeout, None).await?;
+    // Pre-rename 0.1.0 daemon RPC path fallback when OpenSSH Subsystem libreufi is not yet deployed.
+    if reply_line.is_empty() {
+        (reply_line, status) = ssh_rpc_once(
+            user,
+            host,
+            port,
+            extra_opts,
+            method,
+            &params,
+            timeout,
+            Some("if [ -x /usr/sbin/libreufid ]; then /usr/sbin/libreufid rpc --role admin; else /usr/sbin/librefid rpc --role admin; fi"),
+        )
+        .await?;
+    }
+    if reply_line.is_empty() {
         bail!("ssh rpc returned empty response (exit={status})");
     }
     let resp: Value = serde_json::from_str(&reply_line)
@@ -351,6 +474,27 @@ pub async fn ssh_rpc_call_with_timeout(
         bail!("rpc error: {err}");
     }
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
+pub fn resolve_host_list(file: Option<&Path>, hosts_csv: Option<&str>) -> Result<Vec<String>> {
+    if let Some(csv) = hosts_csv {
+        let list: Vec<String> = csv
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+    if let Some(p) = file {
+        let site = load_site(p)?;
+        let list: Vec<String> = site.devices.values().map(|d| d.host.clone()).collect();
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+    bail!("provide --hosts <ip1,ip2,...> or --file <site.toml>")
 }
 
 fn extract_section<'a>(text: &'a str, start_marker: &str, end_marker: &str) -> &'a str {
@@ -916,6 +1060,8 @@ async fn main() -> Result<()> {
             txq_memory_limit_bytes,
             rts_threshold,
             clear_rts,
+            ani_enable,
+            ppe_bridge_offload,
         } => {
             let req = RadioTuneRequest {
                 band,
@@ -924,6 +1070,8 @@ async fn main() -> Result<()> {
                 aql_threshold_us,
                 txq_limit_pkts,
                 txq_memory_limit_bytes,
+                ani_enable,
+                ppe_bridge_offload,
                 station_airtime_weight: None,
             };
             let res = ssh_rpc_call(
@@ -936,6 +1084,105 @@ async fn main() -> Result<()> {
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::LocateClient {
+            file,
+            hosts,
+            client_mac,
+            client_ip,
+            arp_ssh,
+            show_mac,
+            ssh_port,
+            ssh_user,
+            ssh_opt,
+        } => {
+            let host_list = resolve_host_list(file.as_deref(), hosts.as_deref())?;
+            let rep = rf_ops::locate_client(
+                &host_list,
+                &ssh_user,
+                ssh_port,
+                &ssh_opt,
+                client_mac.as_deref(),
+                client_ip.as_deref(),
+                arp_ssh.as_deref(),
+                show_mac,
+            )
+            .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                rf_ops::print_client_location_human(&rep);
+            }
+        }
+        Commands::Bench {
+            file,
+            hosts,
+            client_mac,
+            client_ip,
+            arp_ssh,
+            show_mac,
+            lan_url,
+            lan_server_ssh,
+            lan_bind_ip,
+            lan_port,
+            lan_megabytes,
+            ping_target,
+            internet_url,
+            no_internet,
+            ssh_port,
+            ssh_user,
+            ssh_opt,
+        } => {
+            let host_list = resolve_host_list(file.as_deref(), hosts.as_deref())?;
+            let inet = (!no_internet).then_some(internet_url.as_str());
+            let rep = rf_ops::run_bench(
+                &host_list,
+                &ssh_user,
+                ssh_port,
+                &ssh_opt,
+                client_mac.as_deref(),
+                client_ip.as_deref(),
+                arp_ssh.as_deref(),
+                show_mac,
+                lan_url.as_deref(),
+                lan_server_ssh.as_deref(),
+                lan_bind_ip.as_deref(),
+                lan_port,
+                lan_megabytes,
+                ping_target.as_deref(),
+                inet,
+            )
+            .await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                rf_ops::print_bench_human(&rep);
+            }
+        }
+        Commands::MeshSwitchChannel {
+            root_host,
+            child_host,
+            channel,
+            width,
+            gateway_ip,
+            rollback_secs,
+            ssh_port,
+            ssh_user,
+            ssh_opt,
+        } => {
+            let rep = rf_ops::mesh_switch_channel(
+                &root_host,
+                &child_host,
+                &ssh_user,
+                ssh_port,
+                &ssh_opt,
+                channel,
+                width,
+                &gateway_ip,
+                rollback_secs,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Commands::Topology { file } => {
             let site = load_site(&file)?;

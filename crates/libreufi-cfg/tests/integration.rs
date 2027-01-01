@@ -524,4 +524,19 @@ radio.3.ieee_mode=11naht160
     assert_eq!(r6.channel.fixed(), Some(37));
     assert_eq!(r6.width_mhz, 160);
     assert_eq!(r6.htmode, "EHT160");
+
+    let sys_cfg_chanbw = r#"
+radio.3.status=enabled
+radio.3.phyname=wifi2
+radio.3.channel=37
+radio.3.chanbw=160
+radio.3.cwm.mode=2
+"#;
+    let parsed_cb = parse_unifi_system_cfg(sys_cfg_chanbw, None, &base).unwrap();
+    let RoleConfig::Ap { radios: rcb, .. } = &parsed_cb.role_config else {
+        panic!("expected AP role");
+    };
+    let r6_cb = rcb.iter().find(|r| r.band == Band::Band6g).unwrap();
+    assert_eq!(r6_cb.width_mhz, 160);
+    assert_eq!(r6_cb.htmode, "EHT160");
 }

@@ -28,6 +28,10 @@ pub struct RadioTuneRequest {
     #[serde(default)]
     pub txq_memory_limit_bytes: Option<u32>,
     #[serde(default)]
+    pub ani_enable: Option<bool>,
+    #[serde(default)]
+    pub ppe_bridge_offload: Option<bool>,
+    #[serde(default)]
     pub station_airtime_weight: Option<StationWeightSpec>,
 }
 
@@ -91,6 +95,8 @@ pub struct RadioRfDiag {
     pub fq_limit_pkts: Option<u32>,
     pub fq_memory_limit_bytes: Option<u32>,
     pub rts_threshold: Option<i32>,
+    #[serde(default)]
+    pub ani_enable: Option<bool>,
     pub active_user_vaps: usize,
     pub active_user_sta_count: usize,
     pub user_tx_bytes: u64,
@@ -475,6 +481,33 @@ pub fn read_phy_debugfs(root_prefix: &Path, phy_idx: u8) -> PhyDebugfsState {
     st
 }
 
+fn query_qsdk_ani_enable(root_prefix: &Path, band: &str) -> Option<bool> {
+    if root_prefix != Path::new("/") {
+        return None;
+    }
+    let wdev = match band {
+        "2g" => "wifi0",
+        "5g" => "wifi1",
+        "6g" => "wifi2",
+        _ => return None,
+    };
+    if !Path::new("/sys/class/net").join(wdev).exists() {
+        return None;
+    }
+    let out = Command::new("/bin/sh")
+        .args(["/usr/sbin/cfg80211tool", wdev, "get_ani_enable"])
+        .output()
+        .ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    if txt.contains("get_ani_enable:1") {
+        Some(true)
+    } else if txt.contains("get_ani_enable:0") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub fn band_to_phy_idx(band: &str) -> Result<u8, String> {
     match band.to_ascii_lowercase().as_str() {
         "2g" | "ng" | "radio0" | "phy0" => Ok(0),
@@ -552,8 +585,63 @@ pub fn apply_linux_radio_tuning(
         }
     }
 
+    if let Some(en) = req.ppe_bridge_offload {
+        let ppe_path = root_prefix.join("proc/sys/ppe/bridge_mgr/fdb_disabled");
+        if ppe_path.exists() && (!dry_run || root_prefix != Path::new("/")) {
+            fs::write(&ppe_path, if en { "0\n" } else { "1\n" })
+                .map_err(|e| format!("write {}: {e}", ppe_path.display()))?;
+        }
+    }
+
     if dry_run || root_prefix != Path::new("/") {
         return Ok(());
+    }
+
+    let is_qsdk = crate::qsdk::is_qsdk_platform(root_prefix);
+    let qsdk_radio = match req.band.to_ascii_lowercase().as_str() {
+        "2g" | "ng" | "radio0" | "wifi0" => Some("wifi0"),
+        "5g" | "na" | "radio1" | "wifi1" => Some("wifi1"),
+        "6g" | "6e" | "radio2" | "wifi2" => Some("wifi2"),
+        _ => None,
+    };
+
+    if is_qsdk {
+        if let (Some(en), Some(wdev)) = (req.ani_enable, qsdk_radio) {
+            let val = if en { "1" } else { "0" };
+            let out = Command::new("/bin/sh")
+                .args(["/usr/sbin/cfg80211tool", wdev, "ani_enable", val])
+                .output()
+                .map_err(|e| format!("run cfg80211tool {wdev} ani_enable {val}: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "cfg80211tool {wdev} ani_enable {val} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        if req.clear_rts || req.rts_threshold.is_some() {
+            if let Some(wdev) = qsdk_radio {
+                let rts_arg = if req.clear_rts {
+                    "off".to_string()
+                } else {
+                    req.rts_threshold.unwrap_or(2347).to_string()
+                };
+                let prefix = format!("{wdev}ap");
+                if let Ok(rd) = fs::read_dir(root_prefix.join("sys/class/net")) {
+                    for ent in rd.flatten() {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        let matches = name.starts_with(&prefix)
+                            || (wdev == "wifi1"
+                                && (name.starts_with("vwireap") || name.starts_with("vwiresta")));
+                        if matches && !name.contains('.') {
+                            let _ = Command::new("iwconfig")
+                                .args([&name, "rts", &rts_arg])
+                                .output();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let phy_name = format!("phy{phy_idx}");
@@ -569,16 +657,18 @@ pub fn apply_linux_radio_tuning(
         Ok(())
     };
 
-    if req.clear_rts {
-        run_iw(&["phy".into(), phy_name.clone(), "set".into(), "rts".into(), "off".into()])?;
-    } else if let Some(rts) = req.rts_threshold {
-        run_iw(&[
-            "phy".into(),
-            phy_name.clone(),
-            "set".into(),
-            "rts".into(),
-            rts.to_string(),
-        ])?;
+    if !is_qsdk {
+        if req.clear_rts {
+            run_iw(&["phy".into(), phy_name.clone(), "set".into(), "rts".into(), "off".into()])?;
+        } else if let Some(rts) = req.rts_threshold {
+            run_iw(&[
+                "phy".into(),
+                phy_name.clone(),
+                "set".into(),
+                "rts".into(),
+                rts.to_string(),
+            ])?;
+        }
     }
     if let Some(limit) = req.txq_limit_pkts {
         run_iw(&[
@@ -1015,6 +1105,7 @@ pub fn collect_native_rf_diagnostics(
                 fq_limit_pkts: dbg.and_then(|d| d.fq_limit_pkts),
                 fq_memory_limit_bytes: dbg.and_then(|d| d.fq_memory_limit_bytes),
                 rts_threshold: dbg.and_then(|d| d.rts_threshold),
+                ani_enable: query_qsdk_ani_enable(root_prefix, band),
                 active_user_vaps: 0,
                 active_user_sta_count: 0,
                 user_tx_bytes: 0,
@@ -1254,6 +1345,7 @@ pub fn analyze_stock_unifi_snapshots(
                     fq_limit_pkts: None,
                     fq_memory_limit_bytes: None,
                     rts_threshold: None,
+                    ani_enable: None,
                     active_user_vaps: 0,
                     active_user_sta_count: 0,
                     user_tx_bytes: 0,
@@ -1295,6 +1387,7 @@ pub fn analyze_stock_unifi_snapshots(
                 fq_limit_pkts: None,
                 fq_memory_limit_bytes: None,
                 rts_threshold: None,
+                ani_enable: None,
                 active_user_vaps: 0,
                 active_user_sta_count: 0,
                 user_tx_bytes: 0,
@@ -1358,6 +1451,7 @@ pub fn analyze_stock_unifi_snapshots(
                 fq_limit_pkts: None,
                 fq_memory_limit_bytes: None,
                 rts_threshold: None,
+                ani_enable: None,
                 active_user_vaps: 0,
                 active_user_sta_count: 0,
                 user_tx_bytes: 0,
@@ -1695,6 +1789,93 @@ pub fn evaluate_mesh_findings(report: &mut RfDiagnosticsReport) {
         });
     }
 
+    // Detect ETSI UNII-1 23 dBm power cap on 5 GHz mesh backhaul radios.
+    for r in &report.radios {
+        if r.band == "5g" && (r.has_mesh_uplink || r.has_mesh_downlink) && (36..=48).contains(&r.channel) {
+            findings.push(MeshFinding {
+                code: "unii1_23dbm_backhaul_power_cap".to_string(),
+                severity: FindingSeverity::Warn,
+                summary: format!(
+                    "5 GHz mesh radio {} operates on UNII-1 ch {} (ETSI 23 dBm cap)",
+                    r.phy_name, r.channel
+                ),
+                evidence: format!(
+                    "channel={}, width_mhz={}, has_mesh_uplink={}, has_mesh_downlink={}",
+                    r.channel, r.width_mhz, r.has_mesh_uplink, r.has_mesh_downlink
+                ),
+                recommended_action: "Move 5 GHz mesh backhaul to UNII-2e DFS channel 100 (80 MHz) to unlock up to 30 dBm EIRP (+7 dB) legally under ETSI DE.".to_string(),
+                suggested_patch: Some(json!({
+                    "ap": { "radios": { "5g": { "channel": 100, "width_mhz": 80 } } }
+                })),
+            });
+        }
+        if r.ani_enable == Some(false) {
+            findings.push(MeshFinding {
+                code: "qsdk_ani_disabled".to_string(),
+                severity: FindingSeverity::Warn,
+                summary: format!("QSDK Adaptive Noise Immunity is disabled on {} ({})", r.phy_name, r.band),
+                evidence: "ani_enable=false".to_string(),
+                recommended_action: format!(
+                    "Enable ani_enable on {} via `libreufi tune-airtime --band {} --ani-enable true` to cut multipath/noise retries.",
+                    r.band, r.band
+                ),
+                suggested_patch: Some(json!({ "band": r.band, "ani_enable": true })),
+            });
+        }
+    }
+
+    // Detect 5 GHz user SSIDs missing a matching 6 GHz VAP when a 6 GHz radio is available.
+    if report.radios.iter().any(|r| r.band == "6g") {
+        let ssids_6g: std::collections::BTreeSet<&str> = report
+            .vaps
+            .iter()
+            .filter(|v| v.band == "6g" && v.usage == "user" && !v.ssid.is_empty())
+            .map(|v| v.ssid.as_str())
+            .collect();
+        let mut warned: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for v in &report.vaps {
+            if v.band == "5g"
+                && v.usage == "user"
+                && !v.ssid.is_empty()
+                && !ssids_6g.contains(v.ssid.as_str())
+                && warned.insert(v.ssid.as_str())
+            {
+                findings.push(MeshFinding {
+                    code: "wlan_missing_6ghz_offload".to_string(),
+                    severity: FindingSeverity::Warn,
+                    summary: format!(
+                        "SSID '{}' runs on 5 GHz only while a 6 GHz radio is present",
+                        v.ssid
+                    ),
+                    evidence: format!("vap_5g={}, ssid={}", v.name, v.ssid),
+                    recommended_action: "Enable 6 GHz (WPA3-SAE H2E, 160 MHz PSC) on this SSID so clients offload from the 5 GHz mesh radio for full-duplex throughput.".to_string(),
+                    suggested_patch: None,
+                });
+            }
+        }
+    }
+
+    // Detect weak mesh downlink peers causing low-MCS airtime drag on the root AP.
+    for st in &report.stations {
+        let is_mesh_peer = st.usage == "downlink" || st.ifname.starts_with("vwire");
+        if is_mesh_peer && st.signal_dbm <= -78 {
+            findings.push(MeshFinding {
+                code: "low_snr_mesh_peer_airtime_drag".to_string(),
+                severity: FindingSeverity::Warn,
+                summary: format!(
+                    "Mesh peer on {} has weak signal ({} dBm), risking airtime drag",
+                    st.ifname, st.signal_dbm
+                ),
+                evidence: format!(
+                    "ifname={}, signal_dbm={}, tx_bitrate_mbps={:.1}, rx_bitrate_mbps={:.1}",
+                    st.ifname, st.signal_dbm, st.tx_bitrate_mbps, st.rx_bitrate_mbps
+                ),
+                recommended_action: "Improve peer placement, move 5 GHz mesh to UNII-2e DFS (Ch 100, 30 dBm EIRP), or wire this mesh peer to free shared airtime.".to_string(),
+                suggested_patch: None,
+            });
+        }
+    }
+
     report.findings = findings;
 }
 
@@ -1915,5 +2096,138 @@ Station 02:4c:55:00:00:10 (on phy1-ap0)
         assert_eq!(resolve_linux_phy_idx(&dir, "5g").unwrap(), 2);
         assert_eq!(resolve_linux_phy_idx(&dir, "6g").unwrap(), 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evaluates_unii1_ani_6g_offload_and_weak_mesh_peer_findings() {
+        let mut rep = RfDiagnosticsReport {
+            source: "test".to_string(),
+            device_name: "lab-root".to_string(),
+            model: "u7-pro-xgs".to_string(),
+            fw_version: "libreufi-0.1.0".to_string(),
+            sample_window_ms: 2000,
+            uplink: UplinkRfDiag {
+                uplink_type: "wire".to_string(),
+                ifname: "eth0".to_string(),
+                band: None,
+                channel: None,
+                width_mhz: None,
+                bssid: None,
+                ssid: None,
+                signal_dbm: None,
+                noise_dbm: None,
+                snr_db: None,
+                tx_bitrate_mbps: None,
+                rx_bitrate_mbps: None,
+                window_tx_mbps: 10.0,
+                window_rx_mbps: 10.0,
+                window_tx_retry_pct: None,
+                cumulative_tx_packets: 0,
+                cumulative_tx_retries: 0,
+                cumulative_tx_retry_pct: 0.0,
+                cumulative_rts_retries: 0,
+                cumulative_rx_dropped: 0,
+                cumulative_rx_errors: 0,
+            },
+            gateway_latency: None,
+            radios: vec![
+                RadioRfDiag {
+                    phy_name: "phy2".to_string(),
+                    band: "5g".to_string(),
+                    channel: 44,
+                    width_mhz: 80,
+                    noise_dbm: -95,
+                    busy_pct: 20,
+                    tx_pct: 10,
+                    rx_pct: 5,
+                    interference_pct: 5,
+                    aql_enable: None,
+                    aql_threshold_us: None,
+                    aql_pending_total_us: None,
+                    fq_backlog_pkts: None,
+                    fq_memory_usage_bytes: None,
+                    fq_overlimit: None,
+                    fq_overmemory: None,
+                    fq_collisions: None,
+                    fq_limit_pkts: None,
+                    fq_memory_limit_bytes: None,
+                    rts_threshold: None,
+                    ani_enable: Some(false),
+                    active_user_vaps: 1,
+                    active_user_sta_count: 1,
+                    user_tx_bytes: 0,
+                    user_rx_bytes: 0,
+                    has_mesh_uplink: false,
+                    has_mesh_downlink: true,
+                },
+                RadioRfDiag {
+                    phy_name: "phy3".to_string(),
+                    band: "6g".to_string(),
+                    channel: 37,
+                    width_mhz: 160,
+                    noise_dbm: -98,
+                    busy_pct: 2,
+                    tx_pct: 1,
+                    rx_pct: 1,
+                    interference_pct: 0,
+                    aql_enable: None,
+                    aql_threshold_us: None,
+                    aql_pending_total_us: None,
+                    fq_backlog_pkts: None,
+                    fq_memory_usage_bytes: None,
+                    fq_overlimit: None,
+                    fq_overmemory: None,
+                    fq_collisions: None,
+                    fq_limit_pkts: None,
+                    fq_memory_limit_bytes: None,
+                    rts_threshold: None,
+                    ani_enable: Some(true),
+                    active_user_vaps: 0,
+                    active_user_sta_count: 0,
+                    user_tx_bytes: 0,
+                    user_rx_bytes: 0,
+                    has_mesh_uplink: false,
+                    has_mesh_downlink: false,
+                },
+            ],
+            vaps: vec![VapRfDiag {
+                name: "wifi1ap0".to_string(),
+                band: "5g".to_string(),
+                usage: "user".to_string(),
+                ssid: "CorpNet".to_string(),
+                channel: 44,
+                width_mhz: 80,
+                num_sta: 1,
+                window_tx_mbps: 1.0,
+                window_rx_mbps: 1.0,
+                tx_packets: 100,
+                tx_retries: 2,
+                tx_retry_pct: 2.0,
+                rx_dropped: 0,
+            }],
+            stations: vec![StationRfDiag {
+                ifname: "vwireap0".to_string(),
+                mac: "02:4c:55:00:00:99".to_string(),
+                band: "5g".to_string(),
+                usage: "downlink".to_string(),
+                signal_dbm: -82,
+                tx_bitrate_mbps: 206.0,
+                rx_bitrate_mbps: 34.0,
+                expected_throughput_mbps: None,
+                tx_packets: 500,
+                tx_retries: 50,
+                tx_retry_pct: 10.0,
+                tx_failed: 0,
+                rx_drop_misc: 0,
+                inactive_ms: 0,
+            }],
+            findings: Vec::new(),
+        };
+        evaluate_mesh_findings(&mut rep);
+        let codes: Vec<&str> = rep.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains(&"unii1_23dbm_backhaul_power_cap"), "got {codes:?}");
+        assert!(codes.contains(&"qsdk_ani_disabled"), "got {codes:?}");
+        assert!(codes.contains(&"wlan_missing_6ghz_offload"), "got {codes:?}");
+        assert!(codes.contains(&"low_snr_mesh_peer_airtime_drag"), "got {codes:?}");
     }
 }

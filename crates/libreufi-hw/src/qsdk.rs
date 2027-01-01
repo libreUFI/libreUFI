@@ -293,22 +293,38 @@ pub fn render_qsdk_hostapd_vap_conf(
             lines.push("wpa=2".to_string());
             lines.push("eapol_version=2".to_string());
             lines.push("wpa_pairwise=CCMP".to_string());
-            lines.push(if use_ft {
-                "wpa_key_mgmt=WPA-PSK SAE FT-SAE".to_string()
+            if w.band == Band::Band6g {
+                lines.push(if use_ft {
+                    "wpa_key_mgmt=SAE FT-SAE".to_string()
+                } else {
+                    "wpa_key_mgmt=SAE".to_string()
+                });
+                lines.push("ieee80211w=2".to_string());
+                lines.push("group_mgmt_cipher=AES-128-CMAC".to_string());
+                lines.push("sae_pwe=1".to_string());
+                lines.push("sae_anti_clogging_threshold=5".to_string());
+                lines.push("sae_anti_clogging_grace_period=30".to_string());
+                lines.push("sae_sync=5".to_string());
+                if let Some(psk) = &w.passphrase {
+                    lines.push(format!("sae_password={psk}"));
+                }
             } else {
-                "wpa_key_mgmt=WPA-PSK SAE".to_string()
-            });
-            lines.push("ieee80211w=1".to_string());
-            lines.push("group_mgmt_cipher=AES-128-CMAC".to_string());
-            lines.push("sae_require_mfp=1".to_string());
-            let sae_pwe = if w.band == Band::Band6g { 1 } else { 2 };
-            lines.push(format!("sae_pwe={sae_pwe}"));
-            lines.push("sae_anti_clogging_threshold=5".to_string());
-            lines.push("sae_anti_clogging_grace_period=30".to_string());
-            lines.push("sae_sync=5".to_string());
-            if let Some(psk) = &w.passphrase {
-                lines.push(format!("wpa_passphrase={psk}"));
-                lines.push(format!("sae_password={psk}"));
+                lines.push(if use_ft {
+                    "wpa_key_mgmt=WPA-PSK SAE FT-SAE".to_string()
+                } else {
+                    "wpa_key_mgmt=WPA-PSK SAE".to_string()
+                });
+                lines.push("ieee80211w=1".to_string());
+                lines.push("group_mgmt_cipher=AES-128-CMAC".to_string());
+                lines.push("sae_require_mfp=1".to_string());
+                lines.push("sae_pwe=2".to_string());
+                lines.push("sae_anti_clogging_threshold=5".to_string());
+                lines.push("sae_anti_clogging_grace_period=30".to_string());
+                lines.push("sae_sync=5".to_string());
+                if let Some(psk) = &w.passphrase {
+                    lines.push(format!("wpa_passphrase={psk}"));
+                    lines.push(format!("sae_password={psk}"));
+                }
             }
         }
         WlanSecurity::Wpa3Sae => {
@@ -564,6 +580,9 @@ fn ensure_bridge_and_daemons(cfg: &DeviceConfig) {
         run_cmd_quiet("brctl", &["stp", "br0", "off"]);
         let _ = fs::write("/proc/sys/net/ipv4/conf/br0/arp_accept", "1");
     }
+    if Path::new("/proc/sys/ppe/bridge_mgr/fdb_disabled").exists() {
+        let _ = fs::write("/proc/sys/ppe/bridge_mgr/fdb_disabled", "0\n");
+    }
     run_cmd("ip", &["link", "set", "eth0", "promisc", "on", "allmulticast", "on", "up"]);
     if !Path::new("/sys/class/net/br0/brif/eth0").exists() {
         run_cmd_quiet("brctl", &["addif", "br0", "eth0"]);
@@ -678,7 +697,7 @@ fn init_qsdk_radio(radio_dev: &str, band: Band, country_id: &str) {
     run_cfg80211tool(&[radio_dev, "txchainmask", "3"]);
     run_cfg80211tool(&[radio_dev, "rxchainmask", "3"]);
     run_cfg80211tool(&[radio_dev, "dcs_enable", "0"]);
-    run_cfg80211tool(&[radio_dev, "ani_enable", "0"]);
+    run_cfg80211tool(&[radio_dev, "ani_enable", "1"]);
     run_cfg80211tool(&[radio_dev, "enable_ol_stats", "1"]);
     run_cfg80211tool(&[radio_dev, "set_bcnburst", "1"]);
     if band == Band::Band6g {
@@ -1209,6 +1228,18 @@ mod tests {
         assert!(conf.contains("ieee80211w=2\n"));
         assert!(conf.contains("sae_pwe=1\n"));
         assert!(conf.contains("bridge=br0\n"));
+
+        let mut w6_mixed = w6.clone();
+        w6_mixed.security = WlanSecurity::Wpa2Wpa3Mixed;
+        w6_mixed.pmf = PmfMode::Optional;
+        let conf6m = render_qsdk_hostapd_vap_conf(&cfg, "wifi2ap1", &w6_mixed, 5, 160, Some("192.0.2.10"));
+        assert!(conf6m.contains("wpa_key_mgmt=SAE FT-SAE\n"));
+        assert!(!conf6m.contains("WPA-PSK"));
+        assert!(!conf6m.contains("wpa_passphrase="));
+        assert!(!conf6m.contains("sae_require_mfp="));
+        assert!(conf6m.contains("ieee80211w=2\n"));
+        assert!(conf6m.contains("sae_pwe=1\n"));
+        assert!(conf6m.contains("sae_password=supersecretpass\n"));
 
         let mut w5 = w6.clone();
         w5.band = Band::Band5g;

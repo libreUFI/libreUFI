@@ -23,6 +23,10 @@ Runs standards-compliant Model Context Protocol JSON-RPC 2.0 over stdin/stdout f
 - `plan_fleet_diff`: diffs desired site config against live devices over OpenSSH RPC
 - `get_fleet_status` / `get_wireless_clients`: read-only fleet queries
 - `apply_fleet_confirmed`: two-phase apply with mandatory `confirm_timeout_secs >= 15`
+- `diagnose_rf_and_mesh`: RF airtime, retries, AQL/FQ-CoDel, gateway jitter, UNII-1 23 dBm cap, ANI state, 6 GHz offload gaps, and weak mesh peer findings
+- `tune_mesh_airtime`: live AQL/FQ-CoDel/RTS, QSDK `ani_enable`, and `ppe_bridge_offload` tuning (or commit-confirmed site apply)
+- `locate_wireless_client`: locate which AP, VAP, band, channel, RSSI, and PHY rate a wireless client uses (MAC redacted by default)
+- `run_rf_benchmark`: roaming-aware LAN + Internet benchmark with 1 Hz throughput, `CV%`, `retry%`, loaded ping, and mesh backhaul snapshot
 
 ## 3. Lightweight Controller (`libreufi serve`)
 

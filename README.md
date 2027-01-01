@@ -127,7 +127,7 @@ See [`docs/install-ssh.md`](docs/install-ssh.md) for the complete step-by-step i
 
 ## I have a UniFi device that's not listed as supported, what can I do?
 
-You do not need to memorize bootloader internals to contribute a new device. If you have LAN access to your device and use an AI coding agent (Claude Code, Codex, Cursor, Antigravity, etc.), clone this repository and paste this prompt:
+You do not need to memorize bootloader internals to contribute a new device. If you have LAN access to your device and use an AI coding agent (Codex, Gemini, Cursor, Antigravity, etc.), clone this repository and paste this prompt:
 
 ```text
 I own a UniFi <MODEL NAME> at <DEVICE_IP> on my home network.
@@ -173,7 +173,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the complete human + AI-agent engin
 | [`crates/libreufi-inform`](crates/libreufi-inform) | Verified `TNBU` + `AES-128-GCM U16` / CBC / Zlib / Snappy codec, HTTP `/inform` client, UDP 10001 discovery (+ TLV `0x4c`), UDP 3478 STUN, `MockUnifiController` |
 | [`crates/libreufi-hw`](crates/libreufi-hw) | `models.rs` registry & rootless `inspect_firmware_blob`, `EEPROM` parser, `bootsel` A/B slots, `rekey_ipq53xx_uboot`, QSDK mesh & LED driver, `rf_diag`, `SimBackend`, `NativeLinuxBackend` |
 | [`crates/libreufid`](crates/libreufid) | Device daemon, OpenSSH subsystem RPC (`readonly` / `operator` / `admin`), `mca-cli-op` shim, `boot-healthcheck`, `probe-inform` |
-| [`crates/libreufi-cli`](crates/libreufi-cli) | `libreufi` CLI (`init`, `schema`, `validate`, `compile`, `models`, `inspect-firmware`, `discover`, `status`, `clients`, `diagnose`, `tune-airtime`, `topology`, `diff`, `apply`, `wlan`, `uboot-rekey`, `mcp`, `serve`) |
+| [`crates/libreufi-cli`](crates/libreufi-cli) | `libreufi` CLI (`init`, `schema`, `validate`, `compile`, `models`, `inspect-firmware`, `discover`, `status`, `clients`, `diagnose`, `tune-airtime`, `locate-client`, `bench`, `mesh-switch-channel`, `topology`, `diff`, `apply`, `wlan`, `uboot-rekey`, `mcp`, `serve`) |
 
 ---
 
@@ -295,4 +295,4 @@ No. `libreUFI` is an independent community project. UniFi and Ubiquiti are trade
 
 ## License
 
-Dual-licensed under [MIT OR Apache-2.0](Cargo.toml) for `libreUFI` source code. Upstream OpenWrt and OpenSSH retain their own licenses.
+[MIT + No Claude (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) for `libreUFI` source code, documentation, and assets. Upstream OpenWrt and OpenSSH retain their own licenses.
